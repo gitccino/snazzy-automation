@@ -215,3 +215,42 @@ it.each([
 it.each(["/booking", "/book-now", "/book2"])("ignores similar prefixes: %s", text => {
   expect(parseMessengerCommand(text, ts)).toBeNull();
 });
+
+it.each([
+  "/mess แมส 14.30 a-12676",
+  "/mess แมส 14.30 A12676",
+  "/mess แมส 14.30 a12676",
+  "/mess แมส 14.30 รหัส 12676",
+  "/mess แมส 14.30 รหัสสินค้า 12676",
+  "/mess แมส 14.30 รหัสสินค้า a12676",
+  "/mess\n❤️ แมส 14.30 ❤️\n❤️รหัสสินค้า a-12676❤️",
+  "/mess ❤️a12676❤️ 14:30",
+  "/mess\n" + String.raw`แมส 14.30\nรหัสสินค้า a12676`,
+])("accepts soldout-style product ID formats and normalizes to A-<n>: %s", (text) => {
+  expect(parseMessengerCommand(text, ts)).toMatchObject({
+    ok: true,
+    command: {
+      type: "mess-register",
+      productId: "A-12676",
+      scheduledAt: "2026-11-13T07:30:00.000Z",
+      scheduleType: "Scheduled",
+    },
+  });
+});
+
+it.each([
+  "/mess แมสเลย a-0",
+  "/mess แมสเลย A01234",
+  "/mess แมสเลย A 1234",
+  "/mess แมสเลย A-1-2",
+  "/mess แมสเลย รหัส 0",
+  "/mess แมสเลย ❤️รหัสสินค้า A-1❤️4❤️",
+  "/mess แมสเลย a1234 A-5678",
+  "/mess แมสเลย A-1 รหัส 2",
+  "/mess แมสเลย a-9007199254740992",
+])("rejects malformed or multiple soldout-style product IDs: %s", (text) => {
+  expect(parseMessengerCommand(text, ts)).toEqual({
+    ok: false,
+    code: "invalid_messenger_command",
+  });
+});

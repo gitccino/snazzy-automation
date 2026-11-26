@@ -275,6 +275,16 @@ it("registers through sanitized Workflow handoff and retains completed items aft
     "Responsible Name": "เจ",
     Status: "Pending",
   });
+  await command(
+    "/mess\n❤️รหัสสินค้า a12677❤️\n🛵 แมสออก 15.00 ค่าแมสปลายทาง",
+  );
+  expect(tasks.at(-1)!.fields).toMatchObject({
+    "Product ID": "A-12677",
+    "Scheduled At": "2026-11-14T08:00:00.000Z",
+    "Schedule Type": "Scheduled",
+    "Responsible Name": "เจ",
+    Status: "Pending",
+  });
   const before = sent.length;
   await command("/book", staff, "C-other");
   expect(sent.length).toBe(before);

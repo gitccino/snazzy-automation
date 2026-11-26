@@ -1,3 +1,4 @@
+import { extractProductIds } from "../line/parser";
 import type { SupportedLineEvent } from "../line/types";
 import type { MessengerInput } from "./types";
 const invalid: MessengerInput = {
@@ -43,14 +44,15 @@ export function parseMessengerCommand(
       ? { ok: true, command: { type: "mess-overview", day: today, page } }
       : invalid;
   }
-  const body = text.slice(5);
-  const ids = Array.from(body.matchAll(/(?<![A-Za-z0-9])A-\S+/gi));
+  const body = text.slice(5).replace(/\\r\\n|\\[rn]/g, "\n");
+  const ids = extractProductIds(body);
   if (
-    ids.length !== 1 ||
-    !/^A-[1-9]\d*$/.test(ids[0]![0]) ||
-    !Number.isSafeInteger(Number(ids[0]![0].slice(2)))
+    ids.malformed ||
+    ids.values.length !== 1 ||
+    !Number.isSafeInteger(Number(ids.values[0]!.slice(2)))
   )
     return invalid;
+  const productId = ids.values[0]!;
   const schedules = Array.from(
     body.matchAll(/แมสเลย(?:ค่า)?|(?<!ค่า[ \t]*)แมสตอนนี้|วันนี้|พรุ่งนี้/g),
   );
@@ -65,7 +67,7 @@ export function parseMessengerCommand(
       ok: true,
       command: {
         type: "mess-register",
-        productId: ids[0]![0],
+        productId,
         scheduledAt: new Date(eventTimestamp).toISOString(),
         scheduleType: "Immediate",
       },
@@ -79,7 +81,7 @@ export function parseMessengerCommand(
     ok: true,
     command: {
       type: "mess-register",
-      productId: ids[0]![0],
+      productId,
       scheduledAt: new Date(
         `${day}T${time[1]!.padStart(2, "0")}:${time[2]}:00+07:00`,
       ).toISOString(),

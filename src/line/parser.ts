@@ -9,7 +9,7 @@ const PRICE = new RegExp(
 const PRICE_LABEL = /(?<![A-Za-z])(?:THB|baht)(?![A-Za-z])|บาท|ราคา/i;
 const SALE_PRICE = new RegExp(`^ราคาขาย\\s*(${PRICE_NUMBER})(?:\\s*${PRICE_CURRENCY})?(?=\\s|$)`, "i");
 
-function extractProductIds(text: string): { values: string[]; malformed: boolean; priceText: string } {
+export function extractProductIds(text: string): { values: string[]; malformed: boolean; priceText: string } {
   // Ignore edge emoji while preserving positions; emoji inside an ID remains invalid.
   const undecorated = text.replace(/(?<!\S)[\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\uFE0F\u200D]+|[\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\uFE0F\u200D]+(?!\S)/gu, decoration => " ".repeat(decoration.length));
   // Validate entire ID candidates, including additional malformed IDs, not numeric prefixes.
