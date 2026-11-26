@@ -180,7 +180,10 @@ it("registers through sanitized Workflow handoff and retains completed items aft
   expect(tasks).toHaveLength(2);
   await command("/mess วันนี้ 13:00 A-10");
   expect(tasks).toHaveLength(3);
-  await command("/mess-overview");
+  await command("/mess invalid");
+  expect(sent.at(-1).messages[0]).toMatchObject({ type: "text", text: "⚠️ ไม่สามารถบันทึกแมสได้" });
+  expect(tasks).toHaveLength(3);
+  await command("/book");
   const flex = sent.at(-1).messages[0];
   expect(flex.type).toBe("flex");
   function findComplete(v: any): string | undefined {
@@ -273,7 +276,7 @@ it("registers through sanitized Workflow handoff and retains completed items aft
     Status: "Pending",
   });
   const before = sent.length;
-  await command("/mess-overview", staff, "C-other");
+  await command("/book", staff, "C-other");
   expect(sent.length).toBe(before);
   expect(
     tasks.every(

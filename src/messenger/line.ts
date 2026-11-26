@@ -1,7 +1,7 @@
 import type { SupportedLineEvent } from "../line/types";
 import type { CommandReply } from "../line/soldout";
 import { messengerOverviewCard } from "./card";
-import { bangkokDay, sanitizeMessengerEvent } from "./parser";
+import { bangkokDay, messengerCommandName, sanitizeMessengerEvent } from "./parser";
 import {
   getOverview,
   handleMessengerAction,
@@ -12,8 +12,7 @@ import type { MessengerAction, MessengerDeps, MessengerResult } from "./types";
 
 export function isMessengerEvent(event: SupportedLineEvent): boolean {
   return event.type === "message"
-    ? !!event.messenger ||
-        /^\/mess(?:-overview)?(?:\s|$)/.test(event.message.text.trim())
+    ? !!event.messenger || messengerCommandName(event.message.text) !== null
     : new URLSearchParams(event.postback.data).has("messenger");
 }
 export function parseMessengerAction(data: string): MessengerAction | null {
@@ -75,7 +74,7 @@ export async function prepareMessengerReply(
     if (!parsed?.ok)
       return {
         kind: "text",
-        text: "⚠️ ใช้ /mess แมสเลย A-1234 หรือ /mess 14:30 A-1234 หรือ /mess พรุ่งนี้ 14:00 A-1234 และ /mess-overview สำหรับรายการวันนี้",
+        text: "⚠️ ไม่สามารถบันทึกแมสได้",
       };
     const c = parsed.command;
     result =

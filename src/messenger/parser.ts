@@ -16,12 +16,18 @@ export function validDay(day: string): boolean {
   const d = new Date(day + "T00:00:00Z");
   return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === day;
 }
+export function messengerCommandName(text: string): "/mess" | "/mess-overview" | null {
+  const command = /^\/(mess-overview|book|mess)(?=\s|$)/.exec(text.trim())?.[1];
+  if (!command) return null;
+  return command === "mess" ? "/mess" : "/mess-overview";
+}
 export function parseMessengerCommand(
   text: string,
   eventTimestamp: number,
 ): MessengerInput | null {
   text = text.trim();
-  if (!/^\/mess(?:-overview)?(?:\s|$)/.test(text)) return null;
+  const name = messengerCommandName(text);
+  if (!name) return null;
   if (
     !Number.isSafeInteger(eventTimestamp) ||
     eventTimestamp < 0 ||
@@ -29,8 +35,8 @@ export function parseMessengerCommand(
   )
     return invalid;
   const today = bangkokDay(eventTimestamp);
-  if (/^\/mess-overview(?:\s|$)/.test(text)) {
-    const m = /^\/mess-overview(?:\s+([1-9]\d*))?$/.exec(text);
+  if (name === "/mess-overview") {
+    const m = /^\S+(?:\s+([1-9]\d*))?$/.exec(text);
     if (!m) return invalid;
     const page = Number(m[1] ?? 1);
     return Number.isSafeInteger(page)
@@ -85,6 +91,8 @@ export function sanitizeMessengerEvent(
   event: SupportedLineEvent,
 ): SupportedLineEvent {
   if (event.type !== "message" || event.messenger) return event;
+  const name = messengerCommandName(event.message.text);
+  if (!name) return event;
   const messenger = parseMessengerCommand(
     event.message.text,
     event.timestamp ?? NaN,
@@ -94,9 +102,7 @@ export function sanitizeMessengerEvent(
     ...event,
     message: {
       ...event.message,
-      text: event.message.text.trim().startsWith("/mess-overview")
-        ? "/mess-overview"
-        : "/mess",
+      text: name,
     },
     messenger,
   };

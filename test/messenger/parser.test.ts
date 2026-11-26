@@ -60,6 +60,8 @@ it("does not default a missing event timestamp", () =>
 it.each([
   ["/mess-overview", "2026-11-13", 1],
   ["/mess-overview 2", "2026-11-13", 2],
+  ["/book", "2026-11-13", 1],
+  ["/book 2", "2026-11-13", 2],
 ])("parses overview %s", (text, day, page) =>
   expect(parseMessengerCommand(text, ts)).toEqual({
     ok: true,
@@ -125,6 +127,8 @@ it.each([
 
 it.each([
   "/mess-overview tomorrow",
+  "/book tomorrow",
+  "/book 0",
   "/mess-overview 14/11/2026",
   "/mess-overview 14/11/2026 2",
   "/mess-overview 0",
@@ -206,4 +210,8 @@ it.each([
   "/mess A-1\nเบอร์ 061.50.44.426\nบ้านเลขที่ 165/27",
 ])("rejects conflicting or missing schedules in varied wording: %s", (text) => {
   expect(parseMessengerCommand(text, ts)).toMatchObject({ ok: false });
+});
+
+it.each(["/booking", "/book-now", "/book2"])("ignores similar prefixes: %s", text => {
+  expect(parseMessengerCommand(text, ts)).toBeNull();
 });
