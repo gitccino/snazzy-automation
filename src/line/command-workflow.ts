@@ -1,3 +1,4 @@
+import { replyMessengerQuote, isDirectMessengerQuote } from "../messenger/quote-reply";
 import { selectPendingVerification } from '../db/pending-verification';
 import { createWorkflowFeedbackRepository } from '../db/workflow-feedback';
 import { createLineReplyRepository } from '../db/line-reply-repository';
@@ -113,8 +114,15 @@ export async function runLineCommandRecovery(
   return { status: "failed" as const };
 }
 
-export class LineCommandWorkflow extends WorkflowEntrypoint<Env,{event:LineIngressEvent;context?:OperationContext;receivedAt?:string}> {
-  async run(input:WorkflowEvent<{event:LineIngressEvent;context?:OperationContext;receivedAt?:string}>,step:WorkflowStep) {
+interface LineCommandWorkflowParams {
+  event: LineIngressEvent;
+  context?: OperationContext;
+  receivedAt?: string;
+  directMessengerQuote?: boolean;
+}
+
+export class LineCommandWorkflow extends WorkflowEntrypoint<Env, LineCommandWorkflowParams> {
+  async run(input: WorkflowEvent<LineCommandWorkflowParams>, step: WorkflowStep) {
     const {event,receivedAt}=input.payload;
     // Legacy persisted events may already have pushed; never adopt them into reply delivery.
     if(!receivedAt)return {status:'ignored' as const};
@@ -130,6 +138,12 @@ export class LineCommandWorkflow extends WorkflowEntrypoint<Env,{event:LineIngre
       if(!input.payload.context && this.env.CONFIGURATION_MODE==='d1')throw new Error('legacy_context_requires_operator_resolution');
       return input.payload.context ?? await captureOperationContext(this.env,event.source.groupId);
     });
+    if (input.payload.directMessengerQuote && isDirectMessengerQuote(event)) {
+      await step.do('direct-messenger-quote', attemptOptions, () =>
+        replyMessengerQuote(this.env, event, receivedAt, context),
+      );
+      return { status: 'settled' as const };
+    }
     const allowed=async(groupId:string)=>(await loadSettingsSnapshot(this.env)).config.lineAllowedGroupIds.includes(groupId);
     if(!await allowed(event.source.groupId))return {status:'ignored' as const};
     const parsed = event.type === 'message' ? parseLineCommand(event.message.text) : null;

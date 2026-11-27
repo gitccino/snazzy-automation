@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { Fetcher } from "../shared/http";
 import { OperationalError } from "../shared/errors";
-import { shiftDay } from "./parser";
+import { bangkokDay, shiftDay } from "./parser";
 import type {
   Completion,
   CreateDelivery,
@@ -159,6 +159,26 @@ export function createMessengerAirtable(config: {
         new Set(found.map((d) => d.productId)).size !== found.length
       )
         throw new Error("Duplicate messenger delivery");
+      return found;
+    },
+    async listOverview(groupIds: string[], day: string) {
+      if (!groupIds.length) return [];
+      const groups = [...new Set(groupIds)].map(g => `{Source Group ID}=${literal(g)}`);
+      const found = (await rows(
+        table,
+        `AND(OR(${groups.join(",")}),OR(${dayFilter(day)},{Status}='Pending'))`,
+      )).map(parseDelivery);
+      if (found.some(d =>
+        !groupIds.includes(d.sourceGroupId) ||
+        (bangkokDay(Date.parse(d.scheduledAt)) !== day && d.status !== "Pending"),
+      )) throw new Error("Messenger overview scope mismatch");
+      const productKeys = found.map(d => JSON.stringify([
+        d.sourceGroupId, bangkokDay(Date.parse(d.scheduledAt)), d.productId,
+      ]));
+      if (
+        new Set(found.map(d => d.id)).size !== found.length ||
+        new Set(productKeys).size !== found.length
+      ) throw new Error("Duplicate messenger delivery");
       return found;
     },
     async create(d: CreateDelivery) {

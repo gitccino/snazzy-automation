@@ -1,3 +1,4 @@
+import { isDirectMessengerQuote, replyMessengerQuote } from "../messenger/quote-reply";
 import { productFieldFetch, productFields } from '../shared/product-field-map';
 import { lookupProductAlbum } from "../db/album-lookup";
 import { z } from "zod";
@@ -72,6 +73,7 @@ export async function handleLineRoute(
   ctx: ExecutionContext,
   override?: LineRouteOverride,
 ): Promise<Response> {
+  const receiptTime = Date.now();
   const rawBody = await request.arrayBuffer();
   const signature = request.headers.get("x-line-signature") ?? "";
   if (
@@ -95,7 +97,7 @@ export async function handleLineRoute(
   }
 
   events = events.map(event => event.type === "queue-trigger" ? event : sanitizeMessengerEvent(event));
-  const receivedAt = new Date().toISOString();
+  const receivedAt = new Date(receiptTime).toISOString();
 
   if (override !== undefined) {
     ctx.waitUntil(override.process(events));
@@ -109,7 +111,69 @@ export async function handleLineRoute(
       config.lineAllowedGroupIds.includes(event.source.groupId),
     );
     const ordinary: typeof accepted = [];
+    const quotes = accepted.filter(isDirectMessengerQuote);
+    // One shared receipt-based budget leaves time for durable handoff before
+    // LINE's acknowledgement deadline. Other events enqueue while reads run.
+    const outcomes: (boolean | undefined)[] = quotes.map(() => undefined);
+    const attempts = quotes.map((event, i) =>
+      replyMessengerQuote(
+        env,
+        event,
+        receivedAt,
+        { ...context, replyGroupId: event.source.groupId },
+        "webhook",
+      ).then(
+        () => {
+          outcomes[i] = true;
+        },
+        () => {
+          outcomes[i] = false;
+        },
+      ),
+    );
+    for (const attempt of attempts) ctx.waitUntil(attempt);
+    const settleQuotes = async () => {
+      if (!quotes.length) return;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const settled = Promise.all(attempts);
+      await Promise.race([
+        settled,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(
+            resolve,
+            Math.max(0, receiptTime + 1_000 - Date.now()),
+          );
+        }),
+      ]);
+      clearTimeout(timer);
+      const fallback = await Promise.all(
+        quotes
+          .filter((_, i) => outcomes[i] !== true)
+          .map(async (event) => ({
+            id: await lineCommandWorkflowId(event.webhookEventId),
+            params: {
+              event,
+              receivedAt,
+              context: { ...context, replyGroupId: event.source.groupId },
+              directMessengerQuote: true,
+            },
+          })),
+      );
+      for (let offset = 0; offset < fallback.length; offset += 100) {
+        const batch = fallback.slice(offset, offset + 100);
+        try {
+          await env.LINE_COMMAND_WORKFLOW.createBatch(batch);
+        } catch {
+          await Promise.all(
+            batch.map(async ({ id }) =>
+              (await env.LINE_COMMAND_WORKFLOW.get(id)).status(),
+            ),
+          );
+        }
+      }
+    };
     for (const event of accepted) {
+      if (isDirectMessengerQuote(event)) continue;
       const parsed = event.type === "message" ? parseLineCommand(event.message.text) : null;
       if (!parsed?.ok || (parsed.command.type !== "docs" && parsed.command.type !== "upload")) {
         ordinary.push(event);
@@ -152,6 +216,7 @@ export async function handleLineRoute(
       })));
       await env.LINE_COMMAND_WORKFLOW.createBatch(batch);
     }
+    await settleQuotes();
   } catch (error) {
     // Discover setup groups only before initialization; never authorize them here.
     if (env.CONFIGURATION_MODE === "d1" && error instanceof Error && error.message === "settings_unavailable") {
@@ -306,6 +371,20 @@ export async function createWebhookDeps(
   return {
     ...(connection ? {messenger:{connection,airtable:createMessengerAirtable({connection,token:env.AIRTABLE_TOKEN,fetch:fetcher}),repo:createMessengerRepository(env.DB),clock,ids,
       profile:(groupId:string,userId:string)=>line.getGroupMemberProfile(groupId,userId),
+      async groupName(groupId: string) {
+        const response = await fetcher(
+          `https://api.line.me/v2/bot/group/${encodeURIComponent(groupId)}/summary`,
+          {
+            headers: { Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` },
+            signal: AbortSignal.timeout(1500),
+          },
+        );
+        if (!response.ok) throw new Error("LINE group summary unavailable");
+        const body = await response.json() as { groupName?: unknown };
+        if (typeof body.groupName !== "string" || !body.groupName.trim())
+          throw new Error("LINE group summary invalid");
+        return body.groupName;
+      },
       async currentPolicy(){const current=(await loadSettingsSnapshot(env)).config;return {allowedGroupIds:current.lineAllowedGroupIds,completionUserIds:current.messengerCompletionUserIds,connection:current.airtableMessengerDeliveriesTableId?{baseId:current.airtableBaseId,productsTableId:current.airtableProductsTableId,deliveriesTableId:current.airtableMessengerDeliveriesTableId}:null};}
     }} : {}),
     mutation,

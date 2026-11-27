@@ -44,8 +44,8 @@ function sameTask(d: Delivery, b: ActionBinding) {
   return (
     d.id === b.deliveryId &&
     d.recordId === b.recordId &&
-    d.sourceGroupId === b.groupId &&
-    bangkokDay(Date.parse(d.scheduledAt)) === b.day
+    d.sourceGroupId === (b.sourceGroupId ?? b.groupId) &&
+    bangkokDay(Date.parse(d.scheduledAt)) === (b.scheduledDay ?? b.day)
   );
 }
 
@@ -54,43 +54,55 @@ export async function getOverview(
   page: number,
   groupId: string,
   deps: MessengerDeps,
+  clampPage = false,
 ): Promise<MessengerResult> {
   const policy = await policyFor(groupId, deps);
   if (!policy) return unavailable();
   if (!validDay(day) || !Number.isSafeInteger(page) || page < 1)
     return message("⚠️ วันที่หรือหน้ารายการไม่ถูกต้อง");
-  const all = await deps.airtable.list(groupId, day);
+  const all = await deps.airtable.listOverview(policy.allowedGroupIds, day);
   if (
     all.some(
       (d) =>
-        d.sourceGroupId !== groupId ||
-        bangkokDay(Date.parse(d.scheduledAt)) !== day,
+        !policy.allowedGroupIds.includes(d.sourceGroupId) ||
+        (bangkokDay(Date.parse(d.scheduledAt)) !== day && d.status !== "Pending"),
     )
   )
     throw new Error("Messenger overview scope mismatch");
-  all.sort(
-    (a, b) =>
+  all.sort((a, b) => {
+    const ad = bangkokDay(Date.parse(a.scheduledAt));
+    const bd = bangkokDay(Date.parse(b.scheduledAt));
+    const rank = (d: string) => d === day ? 0 : d < day ? 1 : 2;
+    return (
+      rank(ad) - rank(bd) ||
+      (ad < day && bd < day ? bd.localeCompare(ad) : ad.localeCompare(bd)) ||
       Date.parse(a.scheduledAt) - Date.parse(b.scheduledAt) ||
       Number(a.productId.slice(2)) - Number(b.productId.slice(2)) ||
-      a.id.localeCompare(b.id),
-  );
-  if (page > Math.max(1, Math.ceil(all.length / 5)))
+      a.id.localeCompare(b.id)
+    );
+  });
+  const pages = Math.max(1, Math.ceil(all.length / 5));
+  if (clampPage) page = Math.min(page, pages);
+  if (page > pages)
     return message("⚠️ ไม่พบหน้ารายการนี้ กรุณาขอรายการหน้าแรกอีกครั้ง");
   const items = all.slice((page - 1) * 5, page * 5);
-  const actions: Record<string, { quote: string; complete: string | null }> =
+  const actions: Record<string, { quote: string | null; complete: string | null }> =
     {};
   for (const d of items) {
-    const quote = deps.ids.next(),
+    const quote = d.sourceGroupId === groupId ? deps.ids.next() : null,
       complete = d.status === "Pending" ? deps.ids.next() : null;
     const binding = {
       deliveryId: d.id,
       recordId: d.recordId,
       groupId,
+      sourceGroupId: d.sourceGroupId,
+      scheduledDay: bangkokDay(Date.parse(d.scheduledAt)),
       day,
       page,
       connection: deps.connection,
     };
-    await deps.repo.putAction({ ...binding, token: quote, kind: "quote" });
+    if (quote)
+      await deps.repo.putAction({ ...binding, token: quote, kind: "quote" });
     if (complete) {
       const prior = await deps.repo.findCompletion(deps.connection, d.recordId);
       await deps.repo.putAction({
@@ -105,13 +117,25 @@ export async function getOverview(
     }
     actions[d.id] = { quote, complete };
   }
+  const groupNames: Record<string, string> = {};
+  // At most three visible groups, resolved together; lookup failures use the card fallback.
+  const visibleGroups = [...new Set(items.map(d => d.sourceGroupId))];
+  await Promise.all(visibleGroups.slice(0, 3).map(async group => {
+    try {
+      const name = await deps.groupName?.(group);
+      if (name?.trim()) groupNames[group] = name;
+    } catch { /* The source ID remains a readable fallback. */ }
+  }));
+  const todayItems = all.filter(d => bangkokDay(Date.parse(d.scheduledAt)) === day);
   return {
     kind: "overview",
     overview: {
       day,
       page,
       total: all.length,
-      done: all.filter((d) => d.status === "Done").length,
+      done: todayItems.filter((d) => d.status === "Done").length,
+      todayTotal: todayItems.length,
+      groupNames,
       items,
       actions,
     },
@@ -257,7 +281,10 @@ export async function handleMessengerAction(
     !binding ||
     binding.kind !== action.kind ||
     binding.groupId !== actor.groupId ||
-    !sameConnection(binding.connection, policy.connection)
+    !sameConnection(binding.connection, policy.connection) ||
+    !policy.allowedGroupIds.includes(binding.sourceGroupId ?? binding.groupId) ||
+    (action.kind === "quote" &&
+      (binding.sourceGroupId ?? binding.groupId) !== actor.groupId)
   )
     return unavailable();
   if (
@@ -293,6 +320,7 @@ export async function handleMessengerAction(
         binding.day === today ? binding.page : 1,
         actor.groupId,
         deps,
+        true,
       );
     } catch {
       return message(
@@ -318,7 +346,7 @@ export async function handleMessengerAction(
     previousObservedIntentId: cycle,
     deliveryId: d.id,
     recordId: d.recordId,
-    groupId: actor.groupId,
+    groupId: d.sourceGroupId,
     connection: deps.connection,
     completion: {
       at: deps.clock.now().toISOString(),
@@ -339,7 +367,10 @@ export async function handleMessengerAction(
   if (!observed || !sameTask(observed, binding)) return unavailable();
   // A denied operation must not consume the sole provider dispatch.
   const latest = await policyFor(actor.groupId, deps);
-  if (!latest?.completionUserIds.includes(actor.userId)) return unavailable();
+  if (
+    !latest?.completionUserIds.includes(actor.userId) ||
+    !latest.allowedGroupIds.includes(binding.sourceGroupId ?? binding.groupId)
+  ) return unavailable();
   if (
     observed.status !== "Done" &&
     (await deps.repo.beginDispatch(intent.id))

@@ -18,7 +18,7 @@ export function validDay(day: string): boolean {
   return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === day;
 }
 export function messengerCommandName(text: string): "/mess" | "/mess-overview" | null {
-  const command = /^\/(mess-overview|book|mess)(?=\s|$)/.exec(text.trim())?.[1];
+  const command = /^\/(mess-overview|book|tipwan|mess)(?=\s|$)/.exec(text.trim())?.[1];
   if (!command) return null;
   return command === "mess" ? "/mess" : "/mess-overview";
 }

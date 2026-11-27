@@ -55,6 +55,56 @@ export function createLineReplyRepository(db: D1Database, clock: Clock) {
       const existing = await db.prepare('SELECT event_id FROM line_reply_dispatches WHERE event_id=?').bind(eventId).first();
       return existing ? 'duplicate' : 'head_changed';
     },
+    // Only this quote path may recover its own pre-send preparation. Never adopt
+    // legacy Workflow rows, which may reserve a queued operation.
+    async prepareDirectQuote(
+      input: Omit<PrepareDispatchInput, "candidateSequence">,
+    ): Promise<string | null> {
+      validateReplyMessages(input.messages);
+      const row = await db
+        .prepare(
+          `INSERT INTO line_reply_dispatches
+        (event_id,group_id,workflow_id,received_at,candidate_sequence,messages_json,phase,updated_at)
+        VALUES(?,?,?,?,NULL,?,'prepared',?)
+        ON CONFLICT(event_id) DO UPDATE SET event_id=excluded.event_id
+          WHERE line_reply_dispatches.group_id=excluded.group_id
+            AND line_reply_dispatches.workflow_id=excluded.workflow_id
+            AND line_reply_dispatches.candidate_sequence IS NULL AND line_reply_dispatches.phase='prepared'
+        RETURNING received_at`,
+        )
+        .bind(
+          input.eventId,
+          input.groupId,
+          input.workflowId,
+          input.receivedAt,
+          JSON.stringify(input.messages),
+          now(),
+        )
+        .first<{ received_at: string }>();
+      return row?.received_at ?? null;
+    },
+    async beginDirectQuote(
+      input: Omit<PrepareDispatchInput, "candidateSequence">,
+    ): Promise<boolean> {
+      validateReplyMessages(input.messages);
+      // Bind the freshly validated payload in the same CAS that owns the send.
+      const result = await db
+        .prepare(
+          `UPDATE line_reply_dispatches SET phase='dispatched', messages_json=?,updated_at=?
+        WHERE event_id=? AND group_id=? AND workflow_id=? AND received_at=? AND candidate_sequence IS NULL AND phase='prepared'
+          AND NOT EXISTS(SELECT 1 FROM line_reply_owner_dispositions d WHERE d.event_id=line_reply_dispatches.event_id)`,
+        )
+        .bind(
+          JSON.stringify(input.messages),
+          now(),
+          input.eventId,
+          input.groupId,
+          input.workflowId,
+          input.receivedAt,
+        )
+        .run();
+      return result.meta.changes === 1;
+    },
     async recordOwnerDisposition(input: { eventId: string; sequence: number; groupId: string; decision: 'confirmed_acceptance' | 'close_unverifiable'; actor: string; reason: string }): Promise<boolean> {
       if (!input.actor.trim() || !input.reason.trim() || !['confirmed_acceptance', 'close_unverifiable'].includes(input.decision)) throw new Error('invalid_owner_disposition');
       const result = await db.prepare(`INSERT INTO line_reply_owner_dispositions(event_id,sequence,group_id,decision,actor,reason,created_at)

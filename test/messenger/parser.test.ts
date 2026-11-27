@@ -62,6 +62,8 @@ it.each([
   ["/mess-overview 2", "2026-11-13", 2],
   ["/book", "2026-11-13", 1],
   ["/book 2", "2026-11-13", 2],
+  ["/tipwan", "2026-11-13", 1],
+  ["/tipwan 2", "2026-11-13", 2],
 ])("parses overview %s", (text, day, page) =>
   expect(parseMessengerCommand(text, ts)).toEqual({
     ok: true,
@@ -129,6 +131,7 @@ it.each([
   "/mess-overview tomorrow",
   "/book tomorrow",
   "/book 0",
+  "/tipwan 0",
   "/mess-overview 14/11/2026",
   "/mess-overview 14/11/2026 2",
   "/mess-overview 0",
@@ -212,7 +215,7 @@ it.each([
   expect(parseMessengerCommand(text, ts)).toMatchObject({ ok: false });
 });
 
-it.each(["/booking", "/book-now", "/book2"])("ignores similar prefixes: %s", text => {
+it.each(["/booking", "/book-now", "/book2", "/tipwan2", "/tipwan-now"])("ignores similar prefixes: %s", text => {
   expect(parseMessengerCommand(text, ts)).toBeNull();
 });
 

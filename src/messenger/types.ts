@@ -44,13 +44,16 @@ export type CreateDelivery = Omit<
 export type Completion = { at: string; userId: string; name: string };
 export type MessengerAction = { kind: "complete" | "quote"; token: string };
 export type ActionBinding = {
+  // Absent on legacy tokens: groupId/day also identify the source task.
+  sourceGroupId?: string;
+  scheduledDay?: string;
   completionCycle?: string | null;
   token: string;
   kind: "complete" | "quote";
   deliveryId: string;
   recordId: string;
-  groupId: string;
-  day: string;
+  groupId: string; // Chat receiving the card.
+  day: string; // Overview day; scheduledDay binds the delivery date.
   page: number;
   connection: DeliveryConnection;
 };
@@ -59,8 +62,10 @@ export type Overview = {
   page: number;
   total: number;
   done: number;
+  todayTotal: number;
+  groupNames?: Record<string, string>;
   items: Delivery[];
-  actions: Record<string, { quote: string; complete: string | null }>;
+  actions: Record<string, { quote: string | null; complete: string | null }>;
 };
 export type MessengerResult =
   | { kind: "overview"; overview: Overview }
@@ -90,6 +95,7 @@ export interface MessengerDeps {
   repo: ReturnType<typeof import("./repository").createMessengerRepository>;
   clock: import("../shared/time").Clock;
   ids: import("../shared/ids").IdGenerator;
+  groupName?(groupId: string): Promise<string>;
   profile(groupId: string, userId: string): Promise<{ displayName: string }>;
   currentPolicy(): Promise<{
     allowedGroupIds: string[];

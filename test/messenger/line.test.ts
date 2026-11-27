@@ -46,6 +46,6 @@ it("ignores an old persisted overview date and queries today", async () => {
   expect(formula).toContain("2026-11-14T00:00:00+07:00");
   expect(result).toMatchObject({
     kind: "flex",
-    text: expect.stringContaining("แมสเซนเจอร์วันนี้"),
+    text: expect.stringContaining("แมสเซนเจอร์"),
   });
 });

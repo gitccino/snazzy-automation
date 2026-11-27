@@ -11,6 +11,7 @@ export interface Env {
   LINE_COMMAND_WORKFLOW: Workflow<{
     event: import("./line/types").LineIngressEvent;
     receivedAt?: string;
+    directMessengerQuote?: boolean;
     context?: import("./settings/schema").OperationContext;
   }>;
   LINE_MUTATION_FOLLOWUP_WORKFLOW: Workflow<
