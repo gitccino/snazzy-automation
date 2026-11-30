@@ -697,6 +697,368 @@ describe("downloadAndGroupSnapshot", () => {
       .first<{ count: number }>();
     expect(groupCount).toEqual({ count: 3 });
   });
+
+  function spyDb(db: D1Database) {
+    const prepared: string[] = [];
+    const wrapped = new Proxy(db, {
+      get(target, prop) {
+        if (prop === "prepare") {
+          return (query: string) => {
+            prepared.push(query);
+            return target.prepare(query);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    return { db: wrapped, prepared };
+  }
+
+  function countApplePhotoIdLookups(queries: string[]): number {
+    return queries.filter(
+      (sql) =>
+        /\bSELECT\b[\s\S]*\bFROM\s+photo_assets\b/i.test(sql) &&
+        /\bapple_photo_id\b/i.test(sql),
+    ).length;
+  }
+
+  it("uses O(1) photo_assets lookups by apple_photo_id across album sizes and 0 when cutoff filters all photos", async () => {
+    const countNonHashPhotoAssetSelects = (queries: string[]) =>
+      queries.filter(
+        (sql) =>
+          /\bSELECT\b[\s\S]*\bFROM\s+photo_assets\b/i.test(sql) &&
+          !/\bcontent_hash\b/i.test(sql),
+      ).length;
+
+    const runCase = async (reusedGroups: number) => {
+      const sourceAlbumId = `batch-${crypto.randomUUID()}`;
+      const reusedIds: string[] = ["orphan-1"];
+      const markerIds = new Set<string>(["m-new"]);
+      for (let g = 1; g <= reusedGroups; g++) {
+        const marker = `m-reused-${g}`;
+        markerIds.add(marker);
+        reusedIds.push(marker);
+        const photoCount = g === 1 ? 3 : 4;
+        for (let p = 1; p <= photoCount; p++) {
+          reusedIds.push(`r-${g}-${p}`);
+        }
+      }
+      const newIds = ["m-new", "n1", "n2", "n3", "n4"];
+      const seedSnapshot: AlbumSnapshot = {
+        sourceAlbumId,
+        fetchedAt: "2026-09-01T08:00:00.000Z",
+        photos: reusedIds.map((id, index) => ({
+          ...sourcePhoto(id, index + 1),
+          sourceAlbumId,
+        })),
+      };
+      const seedDeps = await buildDeps(sourceAlbumId, seedSnapshot, markerIds);
+      const baseDownload = seedDeps.imageSource.download;
+      seedDeps.imageSource.download = async (photo) => {
+        const original = new TextDecoder().decode(
+          await (await baseDownload(photo)).arrayBuffer(),
+        );
+        return new Response(
+          new TextEncoder().encode(`${original}:${sourceAlbumId}`),
+          { headers: { "content-type": "image/jpeg" } },
+        );
+      };
+      const seedRunId = crypto.randomUUID();
+      await seedDeps.repo.createImportRun({
+        id: seedRunId,
+        sourceAlbumId,
+        trigger: "cron",
+      });
+      const seedOutcome = await downloadAndGroupSnapshot(seedDeps, seedRunId);
+      for (const [index, group] of seedOutcome.pendingGroups.entries()) {
+        await seedDeps.repo.setGroupState(group.groupRowId, "succeeded", {
+          productId: `A-${sourceAlbumId}-${index + 1}`,
+          airtableRecordId: `rec-${sourceAlbumId}-${index + 1}`,
+        });
+      }
+      await finalizeImportRun(
+        seedDeps.repo,
+        seedRunId,
+        sourceAlbumId,
+        false,
+        seedOutcome.orphanRange?.count ?? 0,
+        seedOutcome.checkpointPosition,
+      );
+
+      const secondSnapshot: AlbumSnapshot = {
+        sourceAlbumId,
+        fetchedAt: "2026-09-01T09:00:00.000Z",
+        photos: [...reusedIds, ...newIds].map((id, index) => ({
+          ...sourcePhoto(id, index + 1),
+          sourceAlbumId,
+        })),
+      };
+      const spied = spyDb(testEnv().DB);
+      const downloadedIds: string[] = [];
+      const secondDeps = await buildDeps(sourceAlbumId, secondSnapshot, markerIds);
+      secondDeps.ids = sequentialIdGenerator(`${sourceAlbumId}-second-id`);
+      secondDeps.repo = createImportRepository(
+        spied.db,
+        sequentialIdGenerator(`${sourceAlbumId}-row`),
+        secondDeps.clock,
+      );
+      const rawSecondDownload = secondDeps.imageSource.download;
+      secondDeps.imageSource.download = async (photo) => {
+        downloadedIds.push(photo.applePhotoId);
+        const original = new TextDecoder().decode(
+          await (await rawSecondDownload(photo)).arrayBuffer(),
+        );
+        return new Response(
+          new TextEncoder().encode(`${original}:${sourceAlbumId}`),
+          { headers: { "content-type": "image/jpeg" } },
+        );
+      };
+
+      const secondRunId = crypto.randomUUID();
+      await seedDeps.repo.createImportRun({
+        id: secondRunId,
+        sourceAlbumId,
+        trigger: "cron",
+      });
+      spied.prepared.length = 0;
+
+      const outcome = await downloadAndGroupSnapshot(secondDeps, secondRunId);
+
+      expect(countApplePhotoIdLookups(spied.prepared)).toBe(1);
+      expect(countNonHashPhotoAssetSelects(spied.prepared)).toBe(1);
+      expect(downloadedIds).toEqual(newIds);
+      expect(outcome.orphanRange).toEqual({
+        firstApplePhotoId: "orphan-1",
+        lastApplePhotoId: "orphan-1",
+        count: 1,
+      });
+      expect(outcome.checkpointPosition).toBe(reusedIds.length + newIds.length);
+      expect(outcome.pendingGroups).toHaveLength(1);
+      expect(outcome.pendingGroups[0]).toMatchObject({
+        markerPhotoId: "m-new",
+        attachablePhotos: [
+          { applePhotoId: "n1" },
+          { applePhotoId: "n2" },
+          { applePhotoId: "n3" },
+          { applePhotoId: "n4" },
+        ],
+      });
+    };
+
+    await runCase(1);
+    await runCase(3);
+
+    const cutoffAlbumId = `cutoff-${crypto.randomUUID()}`;
+    const cutoffSnapshot: AlbumSnapshot = {
+      sourceAlbumId: cutoffAlbumId,
+      fetchedAt: "2026-09-01T09:00:00.000Z",
+      photos: ["old-1", "old-2", "old-3"].map((id, index) => ({
+        ...sourcePhoto(id, index + 1),
+        sourceAlbumId: cutoffAlbumId,
+        captureAt: "2026-08-01T00:00:00.000Z",
+      })),
+    };
+    const cutoffSpied = spyDb(testEnv().DB);
+    const cutoffDeps = await buildDeps(cutoffAlbumId, cutoffSnapshot, new Set(["old-1"]));
+    cutoffDeps.firstImportCutoffDate = "2026-09-01T00:00:00.000Z";
+    cutoffDeps.repo = createImportRepository(
+      cutoffSpied.db,
+      sequentialIdGenerator(`${cutoffAlbumId}-row`),
+      cutoffDeps.clock,
+    );
+    const cutoffDownload = vi.spyOn(cutoffDeps.imageSource, "download");
+    const cutoffRunId = crypto.randomUUID();
+    await createImportRepository(
+      testEnv().DB,
+      sequentialIdGenerator(`${cutoffAlbumId}-seed`),
+      cutoffDeps.clock,
+    ).createImportRun({
+      id: cutoffRunId,
+      sourceAlbumId: cutoffAlbumId,
+      trigger: "cron",
+    });
+    cutoffSpied.prepared.length = 0;
+
+    const cutoffOutcome = await downloadAndGroupSnapshot(cutoffDeps, cutoffRunId);
+    expect(countApplePhotoIdLookups(cutoffSpied.prepared)).toBe(0);
+    expect(countNonHashPhotoAssetSelects(cutoffSpied.prepared)).toBe(0);
+    expect(cutoffDownload).not.toHaveBeenCalled();
+    expect(cutoffOutcome.pendingGroups).toEqual([]);
+    expect(cutoffOutcome.orphanRange).toBeNull();
+    expect(cutoffOutcome.checkpointPosition).toBe(3);
+  });
+
+  it.each([false, true])(
+    "handles mixed reused, new, promoted ignored, duplicate ids, and out-of-order photos (changed=%s)",
+    async (changed) => {
+      const sourceAlbumId = `mixed-${crypto.randomUUID()}`;
+      const markerIds = new Set(["m1", "m2", "m3"]);
+      const seedIds = ["m1", "r1", "r2", "r3", "r4", "ignore", "promoted"];
+      const snapshot: AlbumSnapshot = {
+        sourceAlbumId,
+        fetchedAt: "2026-09-01T08:00:00.000Z",
+        photos: seedIds.map((id, index) => ({
+          ...sourcePhoto(id, index + 1),
+          sourceAlbumId,
+        })),
+      };
+      const deps = await buildDeps(sourceAlbumId, snapshot, markerIds);
+      const baseDownload = deps.imageSource.download;
+      deps.imageSource.download = async (photo) => {
+        const original = new TextDecoder().decode(
+          await (await baseDownload(photo)).arrayBuffer(),
+        );
+        return new Response(
+          new TextEncoder().encode(`${original}:${sourceAlbumId}`),
+          { headers: { "content-type": "image/jpeg" } },
+        );
+      };
+      deps.marker.detect = async (bytes) => {
+        const label = new TextDecoder().decode(bytes);
+        return label.startsWith("product-ignore")
+          ? "ignore_start"
+          : label.startsWith("marker-")
+            ? "product_start"
+            : "none";
+      };
+
+      const seedRunId = crypto.randomUUID();
+      await deps.repo.createImportRun({
+        id: seedRunId,
+        sourceAlbumId,
+        trigger: "line",
+      });
+      const seedOutcome = await downloadAndGroupSnapshot(deps, seedRunId);
+      expect(seedOutcome.pendingGroups).toHaveLength(1);
+      await deps.repo.setGroupState(
+        seedOutcome.pendingGroups[0]!.groupRowId,
+        "succeeded",
+        {
+          productId: `A-${sourceAlbumId}-1`,
+          airtableRecordId: `rec-${sourceAlbumId}-1`,
+        },
+      );
+      expect(
+        (await deps.repo.findAssetByApplePhotoId(sourceAlbumId, "promoted"))
+          ?.r2Key,
+      ).toBeNull();
+      await finalizeImportRun(deps.repo, seedRunId, sourceAlbumId, false, 0, 7);
+
+      const orderedRun2: Array<[string, number]> = [
+        ["m1", 1],
+        ["r1", 2],
+        ["r2", 3],
+        ["r3", 4],
+        ["r4", 5],
+        ["m2", 6],
+        ["promoted", 7],
+        ["dup-new", 8],
+        ["n1", 9],
+        ["m3", 10],
+        ["dup-new", 11],
+        ["promoted", 12],
+        ["n2", 13],
+      ];
+      const scrambledIndices = [12, 9, 7, 0, 5, 11, 4, 2, 10, 6, 3, 8, 1];
+      snapshot.photos = scrambledIndices.map((idx) => {
+        const [id, position] = orderedRun2[idx]!;
+        return { ...sourcePhoto(id, position), sourceAlbumId };
+      });
+
+      const spied = spyDb(testEnv().DB);
+      const run2Repo = createImportRepository(
+        spied.db,
+        sequentialIdGenerator(`${sourceAlbumId}-run2-row`),
+        deps.clock,
+      );
+      const setAssetR2KeySpy = vi.spyOn(run2Repo, "setAssetR2Key");
+      const downloadedIds: string[] = [];
+      const originalRun2Download = deps.imageSource.download;
+      const run2Deps: ImportServiceDeps = {
+        ...deps,
+        repo: run2Repo,
+        ids: sequentialIdGenerator(`${sourceAlbumId}-run2-id`),
+        imageSource: {
+          getSnapshot: () => Promise.resolve(snapshot),
+          download: async (photo) => {
+            downloadedIds.push(photo.applePhotoId);
+            if (changed && photo.applePhotoId === "promoted") {
+              return new Response(
+                new TextEncoder().encode(`tampered:${sourceAlbumId}`),
+                { headers: { "content-type": "image/jpeg" } },
+              );
+            }
+            return originalRun2Download(photo);
+          },
+        },
+      };
+
+      const run2Id = crypto.randomUUID();
+      await deps.repo.createImportRun({
+        id: run2Id,
+        sourceAlbumId,
+        trigger: "line",
+      });
+      spied.prepared.length = 0;
+
+      if (changed) {
+        await expect(
+          downloadAndGroupSnapshot(run2Deps, run2Id),
+        ).rejects.toMatchObject({
+          code: "photo_asset_content_changed",
+          retryable: false,
+        });
+        expect(countApplePhotoIdLookups(spied.prepared)).toBe(1);
+        expect(setAssetR2KeySpy).not.toHaveBeenCalled();
+        expect(
+          (await deps.repo.findAssetByApplePhotoId(sourceAlbumId, "promoted"))
+            ?.r2Key,
+        ).toBeNull();
+        return;
+      }
+
+      const outcome = await downloadAndGroupSnapshot(run2Deps, run2Id);
+      expect(countApplePhotoIdLookups(spied.prepared)).toBe(1);
+      expect(downloadedIds).toEqual(["m2", "promoted", "dup-new", "n1", "m3", "n2"]);
+      expect(setAssetR2KeySpy).toHaveBeenCalledTimes(1);
+      expect(setAssetR2KeySpy).toHaveBeenCalledWith(
+        sourceAlbumId,
+        "promoted",
+        expect.any(String),
+      );
+      expect(outcome.checkpointPosition).toBe(13);
+      expect(outcome.orphanRange).toBeNull();
+      expect(outcome.pendingGroups).toHaveLength(2);
+      expect(outcome.pendingGroups[0]).toMatchObject({
+        markerPhotoId: "m2",
+      });
+      expect(
+        outcome.pendingGroups[0]!.attachablePhotos.map((p) => p.applePhotoId),
+      ).toEqual(["promoted", "dup-new", "n1"]);
+      expect(outcome.pendingGroups[1]).toMatchObject({
+        markerPhotoId: "m3",
+      });
+      expect(
+        outcome.pendingGroups[1]!.attachablePhotos.map((p) => p.applePhotoId),
+      ).toEqual(["dup-new", "promoted", "n2"]);
+
+      const promotedRow = await deps.repo.findAssetByApplePhotoId(
+        sourceAlbumId,
+        "promoted",
+      );
+      expect(promotedRow?.r2Key).toEqual(expect.any(String));
+      expect(outcome.pendingGroups[0]!.attachablePhotos[0]!.r2Key).toBe(
+        promotedRow!.r2Key,
+      );
+      expect(outcome.pendingGroups[1]!.attachablePhotos[1]!.r2Key).toBe(
+        promotedRow!.r2Key,
+      );
+      expect(outcome.pendingGroups[0]!.attachablePhotos[1]!.r2Key).toBe(
+        outcome.pendingGroups[1]!.attachablePhotos[0]!.r2Key,
+      );
+    },
+  );
 });
 
 describe("processProductGroupAttempt", () => {

@@ -531,3 +531,259 @@ it('requires complete, valid, same-source history to skip reordered confirmed gr
   await db.prepare('UPDATE product_group_image_members SET ordinal=2,r2_key=NULL WHERE group_id=? AND ordinal=5').bind(group.id).run();
   expect(await r.findConfirmedGroup(album,['marker','a','b'])).toBeNull();
 });
+
+describe("findAssetsByApplePhotoIds", () => {
+  function spyDb(db: D1Database) {
+    const prepared: string[] = [];
+    const wrapped = new Proxy(db, {
+      get(target, prop) {
+        if (prop === "prepare") {
+          return (query: string) => {
+            prepared.push(query);
+            return target.prepare(query);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    return { db: wrapped, prepared };
+  }
+
+  it("short-circuits empty input with zero D1 prepare calls and executes one query for non-empty input", async () => {
+    const rawDb = testEnv().DB;
+    const seedRepo = createImportRepository(rawDb, sequentialIdGenerator("seed"), fixedClock("2026-09-01T09:00:00.000Z"));
+    const albumId = `album-${crypto.randomUUID()}`;
+    const runId = crypto.randomUUID();
+    await seedRepo.createImportRun({ id: runId, sourceAlbumId: albumId, trigger: "cron" });
+    await seedRepo.recordPhotoAsset({
+      id: crypto.randomUUID(),
+      sourceAlbumId: albumId,
+      applePhotoId: "apple-1",
+      contentHash: "hash-1",
+      r2Key: "assets/hash-1.jpg",
+      position: 1,
+      isMarker: false,
+      markerKind: "none",
+      importRunId: runId,
+    });
+
+    const spied = spyDb(rawDb);
+    const r = createImportRepository(spied.db, sequentialIdGenerator("row"), fixedClock("2026-09-01T09:00:00.000Z"));
+
+    const empty = await r.findAssetsByApplePhotoIds(albumId, []);
+    expect(empty).toBeInstanceOf(Map);
+    expect(empty.size).toBe(0);
+    expect(spied.prepared).toHaveLength(0);
+
+    const populated = await r.findAssetsByApplePhotoIds(albumId, ["apple-1"]);
+    expect(spied.prepared).toHaveLength(1);
+    expect(populated.size).toBe(1);
+    expect(populated.get("apple-1")).toMatchObject({
+      sourceAlbumId: albumId,
+      applePhotoId: "apple-1",
+      contentHash: "hash-1",
+      r2Key: "assets/hash-1.jpg",
+    });
+  });
+
+  it("scopes lookups to the requested album, filters to requested ids, and deduplicates input ids", async () => {
+    const r = repo();
+    const albumA = `album-${crypto.randomUUID()}`;
+    const albumB = `album-${crypto.randomUUID()}`;
+    const runA = crypto.randomUUID();
+    const runB = crypto.randomUUID();
+    await r.createImportRun({ id: runA, sourceAlbumId: albumA, trigger: "cron" });
+    await r.createImportRun({ id: runB, sourceAlbumId: albumB, trigger: "cron" });
+
+    await r.recordPhotoAsset({
+      id: crypto.randomUUID(),
+      sourceAlbumId: albumA,
+      applePhotoId: "p1",
+      contentHash: "hash-a-1",
+      r2Key: "assets/hash-a-1.jpg",
+      position: 1,
+      isMarker: true,
+      markerKind: "product_start",
+      importRunId: runA,
+    });
+    await r.recordPhotoAsset({
+      id: crypto.randomUUID(),
+      sourceAlbumId: albumA,
+      applePhotoId: "p2",
+      contentHash: "hash-a-2",
+      r2Key: "assets/hash-a-2.jpg",
+      position: 2,
+      isMarker: false,
+      markerKind: "none",
+      importRunId: runA,
+    });
+    await r.recordPhotoAsset({
+      id: crypto.randomUUID(),
+      sourceAlbumId: albumA,
+      applePhotoId: "p3-unrequested",
+      contentHash: "hash-a-3",
+      r2Key: "assets/hash-a-3.jpg",
+      position: 3,
+      isMarker: false,
+      markerKind: "none",
+      importRunId: runA,
+    });
+    await r.recordPhotoAsset({
+      id: crypto.randomUUID(),
+      sourceAlbumId: albumB,
+      applePhotoId: "p1",
+      contentHash: "hash-b-1",
+      r2Key: "assets/hash-b-1.jpg",
+      position: 1,
+      isMarker: false,
+      markerKind: "none",
+      importRunId: runB,
+    });
+    await r.recordPhotoAsset({
+      id: crypto.randomUUID(),
+      sourceAlbumId: albumB,
+      applePhotoId: "p-other-album",
+      contentHash: "hash-b-2",
+      r2Key: "assets/hash-b-2.jpg",
+      position: 2,
+      isMarker: false,
+      markerKind: "none",
+      importRunId: runB,
+    });
+
+    const found = await r.findAssetsByApplePhotoIds(albumA, ["p1", "p2", "p1", "missing", "p-other-album"]);
+    expect([...found.keys()].sort()).toEqual(["p1", "p2"]);
+    expect(found.get("p1")).toMatchObject({
+      sourceAlbumId: albumA,
+      contentHash: "hash-a-1",
+      r2Key: "assets/hash-a-1.jpg",
+      markerKind: "product_start",
+      isMarker: true,
+    });
+    expect(found.get("p2")).toMatchObject({
+      sourceAlbumId: albumA,
+      contentHash: "hash-a-2",
+      r2Key: "assets/hash-a-2.jpg",
+      markerKind: "none",
+      isMarker: false,
+    });
+    expect(found.has("p3-unrequested")).toBe(false);
+    expect(found.has("p-other-album")).toBe(false);
+    expect(found.has("missing")).toBe(false);
+  });
+
+  it("maps legacy rows with null marker_kind and rows with null r2_key", async () => {
+    const db = testEnv().DB;
+    const r = repo();
+    const albumId = `album-${crypto.randomUUID()}`;
+    const runId = crypto.randomUUID();
+    await r.createImportRun({ id: runId, sourceAlbumId: albumId, trigger: "line" });
+
+    await db.batch([
+      db
+        .prepare(
+          `INSERT INTO photo_assets (id, source_album_id, apple_photo_id, content_hash, r2_key, position, is_marker, marker_kind, import_run_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+        )
+        .bind(crypto.randomUUID(), albumId, "legacy-marker", "hash-lm", "assets/lm.jpg", 1, 1, runId, "2026-10-08T00:00:00Z"),
+      db
+        .prepare(
+          `INSERT INTO photo_assets (id, source_album_id, apple_photo_id, content_hash, r2_key, position, is_marker, marker_kind, import_run_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+        )
+        .bind(crypto.randomUUID(), albumId, "legacy-photo", "hash-lp", "assets/lp.jpg", 2, 0, runId, "2026-10-08T00:00:00Z"),
+      db
+        .prepare(
+          `INSERT INTO photo_assets (id, source_album_id, apple_photo_id, content_hash, r2_key, position, is_marker, marker_kind, import_run_id, created_at)
+           VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
+        )
+        .bind(crypto.randomUUID(), albumId, "skipped-photo", "hash-sp", 3, 0, "none", runId, "2026-10-08T00:00:00Z"),
+      db
+        .prepare(
+          `INSERT INTO photo_assets (id, source_album_id, apple_photo_id, content_hash, r2_key, position, is_marker, marker_kind, import_run_id, created_at)
+           VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
+        )
+        .bind(crypto.randomUUID(), albumId, "ignore-marker", "hash-im", 4, 0, "ignore_start", runId, "2026-10-08T00:00:00Z"),
+    ]);
+
+    const found = await r.findAssetsByApplePhotoIds(albumId, [
+      "legacy-marker",
+      "legacy-photo",
+      "skipped-photo",
+      "ignore-marker",
+    ]);
+    expect(found.size).toBe(4);
+    expect(found.get("legacy-marker")).toMatchObject({
+      markerKind: "product_start",
+      isMarker: true,
+      r2Key: "assets/lm.jpg",
+    });
+    expect(found.get("legacy-photo")).toMatchObject({
+      markerKind: "none",
+      isMarker: false,
+      r2Key: "assets/lp.jpg",
+    });
+    expect(found.get("skipped-photo")).toMatchObject({
+      markerKind: "none",
+      isMarker: false,
+      r2Key: null,
+    });
+    expect(found.get("ignore-marker")).toMatchObject({
+      markerKind: "ignore_start",
+      isMarker: false,
+      r2Key: null,
+    });
+  });
+
+  it("loads more than 100 apple photo ids in a single D1 query", async () => {
+    const rawDb = testEnv().DB;
+    const seedRepo = createImportRepository(rawDb, sequentialIdGenerator("seed"), fixedClock("2026-09-01T09:00:00.000Z"));
+    const albumId = `album-${crypto.randomUUID()}`;
+    const runId = crypto.randomUUID();
+    await seedRepo.createImportRun({ id: runId, sourceAlbumId: albumId, trigger: "cron" });
+
+    const requestedIds = Array.from({ length: 120 }, (_, i) => `photo-${i + 1}`);
+    const extraIds = Array.from({ length: 5 }, (_, i) => `extra-${i + 1}`);
+    const allIds = [...requestedIds, ...extraIds];
+    await rawDb.batch(
+      allIds.map((applePhotoId, index) =>
+        rawDb
+          .prepare(
+            `INSERT INTO photo_assets (id, source_album_id, apple_photo_id, content_hash, r2_key, position, is_marker, marker_kind, import_run_id, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .bind(
+            crypto.randomUUID(),
+            albumId,
+            applePhotoId,
+            `hash-${applePhotoId}`,
+            `assets/hash-${applePhotoId}.jpg`,
+            index + 1,
+            0,
+            "none",
+            runId,
+            "2026-09-01T09:00:00.000Z",
+          ),
+      ),
+    );
+
+    const spied = spyDb(rawDb);
+    const r = createImportRepository(spied.db, sequentialIdGenerator("row"), fixedClock("2026-09-01T09:00:00.000Z"));
+    const found = await r.findAssetsByApplePhotoIds(albumId, requestedIds);
+
+    expect(spied.prepared).toHaveLength(1);
+    expect(found.size).toBe(120);
+    for (const [index, id] of requestedIds.entries()) {
+      expect(found.get(id)).toMatchObject({
+        applePhotoId: id,
+        contentHash: `hash-${id}`,
+        r2Key: `assets/hash-${id}.jpg`,
+        position: index + 1,
+      });
+    }
+    for (const id of extraIds) {
+      expect(found.has(id)).toBe(false);
+    }
+  });
+});

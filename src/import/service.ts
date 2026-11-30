@@ -1,5 +1,5 @@
 import type { Clock, IdGenerator } from "../env";
-import type { ImportRepository } from "../db/import-repository";
+import type { ImportRepository, PhotoAssetRow } from "../db/import-repository";
 import type { SequenceRepository } from "../db/sequence-repository";
 import type { AuditLog } from "../db/audit";
 import type { AlbumSnapshot, ImageSource, SourcePhoto } from "../icloud/types";
@@ -169,9 +169,16 @@ export async function downloadAndGroupSnapshot(
   let ignoring = false;
   let ignoredGroupCount = 0;
   let uncountedNewIgnoreGroup = false;
+  const sortedEligiblePhotos = [...eligiblePhotos].sort((a, b) => a.position - b.position);
+  const assetsByApplePhotoId = new Map<string, Pick<PhotoAssetRow, "contentHash" | "markerKind" | "r2Key">>(
+    await deps.repo.findAssetsByApplePhotoIds(
+      deps.sourceAlbumId,
+      sortedEligiblePhotos.map((photo) => photo.applePhotoId),
+    ),
+  );
   const groupingPhotos: GroupingPhoto[] = [];
-  for (const photo of [...eligiblePhotos].sort((a, b) => a.position - b.position)) {
-    const asset = await deps.repo.findAssetByApplePhotoId(deps.sourceAlbumId, photo.applePhotoId);
+  for (const photo of sortedEligiblePhotos) {
+    const asset = assetsByApplePhotoId.get(photo.applePhotoId) ?? null;
     let bytes: ArrayBuffer | undefined;
     const loadBytes = async () => bytes ??= await (await deps.imageSource.download(photo)).arrayBuffer();
     const markerKind = asset?.markerKind ?? await deps.marker.detect(await loadBytes());
@@ -207,8 +214,10 @@ export async function downloadAndGroupSnapshot(
           applePhotoId: photo.applePhotoId, contentHash, r2Key, position: photo.position,
           isMarker: markerKind === "product_start", markerKind, importRunId,
         });
+        assetsByApplePhotoId.set(photo.applePhotoId, { contentHash, markerKind, r2Key });
       } else {
         await deps.repo.setAssetR2Key(deps.sourceAlbumId, photo.applePhotoId, r2Key!);
+        assetsByApplePhotoId.set(photo.applePhotoId, { ...asset, r2Key });
       }
     }
     groupingPhotos.push({ applePhotoId: photo.applePhotoId, position: photo.position,

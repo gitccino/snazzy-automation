@@ -51,6 +51,7 @@ export interface ImportRepository {
   }): Promise<void>;
   findAssetByContentHash(contentHash: string): Promise<PhotoAssetRow | null>;
   findAssetByApplePhotoId(sourceAlbumId: string, applePhotoId: string): Promise<PhotoAssetRow | null>;
+  findAssetsByApplePhotoIds(sourceAlbumId: string, applePhotoIds: readonly string[]): Promise<Map<string, PhotoAssetRow>>;
   listAssetsForAlbum(sourceAlbumId: string): Promise<PhotoAssetRow[]>;
   setAssetR2Key(sourceAlbumId: string, applePhotoId: string, r2Key: string): Promise<void>;
   recordPhotoAsset(input: Omit<PhotoAssetRow, "createdAt">): Promise<void>;
@@ -318,6 +319,21 @@ export function createImportRepository(db: D1Database, _ids: IdGenerator, clock:
         .bind(sourceAlbumId, applePhotoId)
         .first();
       return row === null ? null : toAssetRow(row as Record<string, unknown>);
+    },
+
+    async findAssetsByApplePhotoIds(sourceAlbumId, applePhotoIds) {
+      const uniqueIds = [...new Set(applePhotoIds)];
+      if (uniqueIds.length === 0) return new Map();
+      const rows = await db
+        .prepare(`SELECT * FROM photo_assets WHERE source_album_id = ? AND apple_photo_id IN (SELECT value FROM json_each(?))`)
+        .bind(sourceAlbumId, JSON.stringify(uniqueIds))
+        .all();
+      return new Map(
+        rows.results.map((r) => {
+          const asset = toAssetRow(r);
+          return [asset.applePhotoId, asset];
+        }),
+      );
     },
 
     async listAssetsForAlbum(sourceAlbumId) {
