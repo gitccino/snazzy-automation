@@ -153,7 +153,7 @@ it("attempts later events despite reply failure without replaying an uncertain m
   expect(h.line.replyText).not.toHaveBeenCalled();
   expect(saleReply?.[1]).toEqual(expect.any(Array));
   expect(h.writes).toHaveLength(1);
-  expect(h.line.getGroupMemberProfile).toHaveBeenCalledTimes(2);
+  expect(h.state().soldBy).toBe("Mint (U1)");
 });
 
 it("does not starve a later event on repeated invalid reply-token redeliveries", async () => {
@@ -172,7 +172,11 @@ it.each(["soldout", "revert"] as const)("recovers completed %s when saving the d
     await processLineEvents([event], h.d);
     await prepareRevert(h.actor, h.source("revert"), h.d);
     const pending = (await h.d.repo.findPendingBySourceEvent(h.source("revert")))!;
-    event = { type: "postback", source: event.source, webhookEventId: h.source("approve"), replyToken: "reply-revert", postback: { data: `action=revert&decision=approve&token=${pending.token}` } };
+    event = {
+      type: "postback", source: { ...event.source, userId: "U2" }, webhookEventId: h.source("approve"),
+      replyToken: "reply-revert", postback: { data: `action=revert&decision=approve&token=${pending.token}` },
+    };
+    h.line.getGroupMemberProfile.mockResolvedValue({ userId: "U2", displayName: "Fern" });
   }
   const save = h.d.repo.saveEventReply.bind(h.d.repo);
   h.d.repo.saveEventReply = vi.fn().mockRejectedValueOnce(new Error("outcome unavailable")).mockImplementation(save);
@@ -182,6 +186,9 @@ it.each(["soldout", "revert"] as const)("recovers completed %s when saving the d
   const delivered = h.line.sendReplyMessages.mock.lastCall;
   expect(delivered?.[1]?.[0]?.altText).toContain(kind === "soldout" ? "เป็น Out ราคา 100" : "สำเร็จ");
   expect(h.writes).toHaveLength(kind === "soldout" ? 1 : 2);
+  const action = await testEnv().DB.prepare("SELECT actor FROM line_actions WHERE product_id = ? AND kind = ?")
+    .bind(h.productId, kind).first<{ actor: string }>();
+  expect(action?.actor).toBe(kind === "soldout" ? "Mint (U1)" : "Fern (U2)");
 });
 
 it("releases a claimed event when correlation ID generation fails", async () => {
