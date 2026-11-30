@@ -4,6 +4,7 @@ import { safeFetch, type Fetcher } from "../shared/http";
 export interface HostDiscoveryResult {
   host: string;
   attempts: number;
+  response: Response;
 }
 
 const DEFAULT_HOST = "p01-sharedstreams.icloud.com";
@@ -14,15 +15,16 @@ function webstreamUrl(host: string, token: string): string {
 
 export async function discoverHost(token: string, fetcher: Fetcher): Promise<HostDiscoveryResult> {
   const redact = [new RegExp(token, "g")];
+  const request: RequestInit = {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ streamCtag: null }),
+  };
 
   let host = DEFAULT_HOST;
   let response: Response;
   try {
-    response = await fetcher(webstreamUrl(host, token), {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ streamCtag: null }),
-    });
+    response = await fetcher(webstreamUrl(host, token), request);
   } catch {
     throw new OperationalError("ICLOUD_HOST_DISCOVERY_FAILED", "network error discovering iCloud host", true);
   }
@@ -37,16 +39,12 @@ export async function discoverHost(token: string, fetcher: Fetcher): Promise<Hos
       );
     }
     host = redirectHost;
-    await safeFetch(
+    response = await safeFetch(
       webstreamUrl(host, token),
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ streamCtag: null }),
-      },
+      request,
       { fetcher, redactUrlPatterns: redact }
     );
-    return { host, attempts: 2 };
+    return { host, attempts: 2, response };
   }
 
   if (response.status >= 400) {
@@ -54,5 +52,5 @@ export async function discoverHost(token: string, fetcher: Fetcher): Promise<Hos
     await safeFetch(webstreamUrl(host, token), { method: "POST" }, { fetcher, redactUrlPatterns: redact });
   }
 
-  return { host, attempts: 1 };
+  return { host, attempts: 1, response };
 }

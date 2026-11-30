@@ -105,9 +105,9 @@ export function createICloudClient(input: string, fetcher: Fetcher): ImageSource
 
   async function getSnapshot(): Promise<AlbumSnapshot> {
     const sourceAlbumId = await sourceAlbumIdPromise;
-    const { host } = await discoverHost(token, fetcher);
+    const { host, response } = await discoverHost(token, fetcher);
 
-    const webstreamRes = await safeFetch(
+    const webstreamRes = response.ok ? response : await safeFetch(
       `https://${host}/${token}/sharedstreams/webstream`,
       {
         method: "POST",

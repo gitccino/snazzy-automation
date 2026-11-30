@@ -21,10 +21,8 @@ function scriptedFetcher(webstreamPhotos: Array<{ photoGuid: string }>) {
   };
   return (async () => {
     call += 1;
-    // discoverHost consumes one webstream request; getSnapshot then refetches
-    // webstream before requesting webasseturls. Cycle webstream, webstream, items.
-    const phase = (call - 1) % 3;
-    if (phase < 2) {
+    const phase = (call - 1) % 2;
+    if (phase === 0) {
       return new Response(JSON.stringify(webstreamBody), { status: 200 });
     }
     return new Response(JSON.stringify(itemsBody), { status: 200 });
