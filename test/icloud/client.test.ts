@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { createICloudClient, deriveSourceAlbumId } from "../../src/icloud/client";
 import { groupByMarkers } from "../../src/import/grouping";
 import { WEBASSETURLS_FIXTURE, WEBSTREAM_FIXTURE } from "../helpers/fixtures";
+import { createScriptedFetcher } from "../helpers/fakes";
 
 function scriptedFetcher(responses: Array<{ status: number; body?: unknown; headers?: Record<string, string> }>) {
   let call = 0;
@@ -24,6 +25,106 @@ describe("deriveSourceAlbumId", () => {
 });
 
 describe("createICloudClient.getSnapshot", () => {
+  it.each([false, true])("reuses the discovery listing with redirect=%s", async (redirect) => {
+    const host = redirect ? "p07-sharedstreams.icloud.com" : "p01-sharedstreams.icloud.com";
+    const { fetcher, calls } = createScriptedFetcher([
+      ...(redirect ? [{ status: 330, headers: { "x-apple-mme-host": host } }] : []),
+      { status: 200, body: JSON.stringify(WEBSTREAM_FIXTURE) },
+      { status: 200, body: JSON.stringify(WEBASSETURLS_FIXTURE) },
+    ]);
+
+    const snapshot = await createICloudClient("TOKEN-XYZ", fetcher).getSnapshot();
+
+    expect(snapshot.photos.map(({ applePhotoId, position, captureAt, derivativeUrl }) => ({
+      applePhotoId, position, captureAt, derivativeUrl,
+    }))).toEqual([
+      {
+        applePhotoId: "AAAA-1111",
+        position: 0,
+        captureAt: "2026-08-31T09:00:00Z",
+        derivativeUrl: "https://cvws.icloud-content.com/A/aaaa?o=1&v=1&x=1&s=1&a=1&k=1&e=1",
+      },
+      {
+        applePhotoId: "BBBB-2222",
+        position: 1,
+        captureAt: "2026-08-31T09:01:00Z",
+        derivativeUrl: "https://cvws.icloud-content.com/B/bbbb?o=1&v=1&x=1&s=1&a=1&k=1&e=1",
+      },
+    ]);
+    expect(calls).toEqual([
+      ...(redirect ? [{
+        input: "https://p01-sharedstreams.icloud.com/TOKEN-XYZ/sharedstreams/webstream",
+        init: { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ streamCtag: null }) },
+      }] : []),
+      {
+        input: `https://${host}/TOKEN-XYZ/sharedstreams/webstream`,
+        init: { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ streamCtag: null }) },
+      },
+      {
+        input: `https://${host}/TOKEN-XYZ/sharedstreams/webasseturls`,
+        init: { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ photoGuids: ["AAAA-1111", "BBBB-2222"] }) },
+      },
+    ]);
+  });
+
+  it.each([false, true])("preserves empty listings without fetching the listing twice with redirect=%s", async (redirect) => {
+    const host = redirect ? "p07-sharedstreams.icloud.com" : "p01-sharedstreams.icloud.com";
+    const { fetcher, calls } = createScriptedFetcher([
+      ...(redirect ? [{ status: 330, headers: { "x-apple-mme-host": host } }] : []),
+      { status: 200, body: JSON.stringify({ photos: [] }) },
+      { status: 200, body: JSON.stringify({ items: {} }) },
+    ]);
+
+    const snapshot = await createICloudClient("TOKEN-XYZ", fetcher).getSnapshot();
+
+    expect(snapshot.photos).toEqual([]);
+    expect(calls.map(({ input }) => input)).toEqual([
+      "https://p01-sharedstreams.icloud.com/TOKEN-XYZ/sharedstreams/webstream",
+      ...(redirect ? [`https://${host}/TOKEN-XYZ/sharedstreams/webstream`] : []),
+      `https://${host}/TOKEN-XYZ/sharedstreams/webasseturls`,
+    ]);
+    expect(calls.at(-1)?.init?.body).toBe(JSON.stringify({ photoGuids: [] }));
+  });
+
+  it.each(["classifier", "initial-redirect", "resolved-redirect"] as const)("preserves the canonical listing fallback after %s", async (recovery) => {
+    const host = recovery === "resolved-redirect" ? "p07-sharedstreams.icloud.com" : "p01-sharedstreams.icloud.com";
+    const exceptionalResponses = recovery === "classifier"
+      ? [{ status: 500 }, { status: 200, body: JSON.stringify({ photos: [] }) }]
+      : recovery === "initial-redirect"
+        ? [{ status: 302 }]
+        : [{ status: 330, headers: { "x-apple-mme-host": host } }, { status: 330 }];
+    const { fetcher, calls } = createScriptedFetcher([
+      ...exceptionalResponses,
+      { status: 200, body: JSON.stringify(WEBSTREAM_FIXTURE) },
+      { status: 200, body: JSON.stringify(WEBASSETURLS_FIXTURE) },
+    ]);
+
+    const snapshot = await createICloudClient("TOKEN-XYZ", fetcher).getSnapshot();
+
+    expect(snapshot.photos.map(({ applePhotoId }) => applePhotoId)).toEqual(["AAAA-1111", "BBBB-2222"]);
+    expect(calls.map(({ input, init }) => ({ input, init }))).toEqual([
+      {
+        input: "https://p01-sharedstreams.icloud.com/TOKEN-XYZ/sharedstreams/webstream",
+        init: { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ streamCtag: null }) },
+      },
+      ...(recovery === "classifier" ? [{
+        input: "https://p01-sharedstreams.icloud.com/TOKEN-XYZ/sharedstreams/webstream",
+        init: { method: "POST" },
+      }] : recovery === "resolved-redirect" ? [{
+        input: `https://${host}/TOKEN-XYZ/sharedstreams/webstream`,
+        init: { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ streamCtag: null }) },
+      }] : []),
+      {
+        input: `https://${host}/TOKEN-XYZ/sharedstreams/webstream`,
+        init: { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ streamCtag: null }) },
+      },
+      {
+        input: `https://${host}/TOKEN-XYZ/sharedstreams/webasseturls`,
+        init: { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ photoGuids: ["AAAA-1111", "BBBB-2222"] }) },
+      },
+    ]);
+  });
+
   it("assigns chronological positions to a newest-first marker and product", async () => {
     const webstream = {
       photos: [
@@ -54,7 +155,6 @@ describe("createICloudClient.getSnapshot", () => {
     const client = createICloudClient(
       "TOKEN-XYZ",
       scriptedFetcher([
-        { status: 200, body: webstream },
         { status: 200, body: webstream },
         { status: 200, body: assetUrls },
       ]),
@@ -89,7 +189,6 @@ describe("createICloudClient.getSnapshot", () => {
   it("returns ordered SourcePhotos with resolved derivative URLs", async () => {
     const fetcher = scriptedFetcher([
       { status: 200, body: WEBSTREAM_FIXTURE },
-      { status: 200, body: WEBSTREAM_FIXTURE },
       { status: 200, body: WEBASSETURLS_FIXTURE },
     ]);
     const client = createICloudClient("TOKEN-XYZ", fetcher);
@@ -112,7 +211,7 @@ describe("createICloudClient.getSnapshot", () => {
   async function readLegacy(ids: string[], dates: Array<string | null | undefined>) {
     const photos = ids.map((photoGuid, i) => ({photoGuid, dateCreated: dates[i], derivatives: {"2048": {checksum: photoGuid}}}));
     return createICloudClient("TOKEN-XYZ", scriptedFetcher([
-      {status: 200, body: {photos}}, {status: 200, body: {photos}},
+      {status: 200, body: {photos}},
       {status: 200, body: {items: Object.fromEntries(ids.map(id => [id, {url_location: "cvws.icloud-content.com", url_path: `/${id}`}]))}},
     ])).getSnapshot();
   }
@@ -163,15 +262,21 @@ describe("createICloudClient.getSnapshot", () => {
     expect(webassetBodies).toEqual([{ photoGuids: ["AAAA-1111", "BBBB-2222"] }]);
   });
 
-  it("rejects malformed iCloud response bodies without exposing them", async () => {
-    const client = createICloudClient(
-      "TOKEN-XYZ",
-      scriptedFetcher([{ status: 200, body: { photos: "not-an-array" } }]),
-    );
-    await expect(client.getSnapshot()).rejects.toMatchObject({
+  it.each([false, true])("rejects malformed discovery bodies with redirect=%s", async (redirect) => {
+    const { fetcher, calls } = createScriptedFetcher([
+      ...(redirect ? [{ status: 330, headers: { "x-apple-mme-host": "p07-sharedstreams.icloud.com" } }] : []),
+      { status: 200, body: JSON.stringify({ photos: "not-an-array" }) },
+    ]);
+
+    await expect(createICloudClient("TOKEN-XYZ", fetcher).getSnapshot()).rejects.toMatchObject({
       code: "icloud_invalid_webstream_response",
       retryable: false,
+      message: expect.not.stringContaining("not-an-array"),
     });
+    expect(calls.map(({ input }) => input)).toEqual([
+      "https://p01-sharedstreams.icloud.com/TOKEN-XYZ/sharedstreams/webstream",
+      ...(redirect ? ["https://p07-sharedstreams.icloud.com/TOKEN-XYZ/sharedstreams/webstream"] : []),
+    ]);
   });
 
   it("keeps existing positions stable when a newer webstream photo is prepended", async () => {
@@ -196,14 +301,12 @@ describe("createICloudClient.getSnapshot", () => {
       "TOKEN-XYZ",
       scriptedFetcher([
         { status: 200, body: WEBSTREAM_FIXTURE },
-        { status: 200, body: WEBSTREAM_FIXTURE },
         { status: 200, body: WEBASSETURLS_FIXTURE },
       ]),
     );
     const clientAfter = createICloudClient(
       "TOKEN-XYZ",
       scriptedFetcher([
-        { status: 200, body: expandedWebstream },
         { status: 200, body: expandedWebstream },
         { status: 200, body: expandedAssetUrls },
       ]),
