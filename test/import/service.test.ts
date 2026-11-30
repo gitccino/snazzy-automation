@@ -300,6 +300,83 @@ describe("downloadAndGroupSnapshot", () => {
     );
   });
 
+  it.each([
+    { firstFails: false, secondFails: false },
+    { firstFails: false, secondFails: true },
+    { firstFails: true, secondFails: true },
+  ])("bounds overlapping downloads and persists in order (first fails: $firstFails, second fails: $secondFails)", async ({ firstFails, secondFails }) => {
+    const sourceAlbumId = `album-${crypto.randomUUID()}`;
+    const importRunId = crypto.randomUUID();
+    const photos = ["marker", "first-product", "last-product"].map((id, index) => ({
+      ...sourcePhoto(id, index + 1),
+      sourceAlbumId,
+    }));
+    const deps = await buildDeps(sourceAlbumId, {
+      sourceAlbumId, fetchedAt: "2026-09-01T08:00:00.000Z", photos,
+    }, new Set(["marker"]));
+    await deps.repo.createImportRun({ id: importRunId, sourceAlbumId, trigger: "cron" });
+
+    let releaseMarker!: () => void;
+    const markerDownload = new Promise<void>(resolve => { releaseMarker = resolve; });
+    const firstFailure = new OperationalError("HTTP_5XX", "first download failed", true);
+    const secondFailure = new OperationalError("HTTP_5XX", "second download failed", true);
+    const putAsset = vi.spyOn(deps.assets, "putIfAbsent");
+    const download = deps.imageSource.download;
+    const started: string[] = [];
+    let secondFinished = false;
+    deps.imageSource.download = async photo => {
+      started.push(photo.applePhotoId);
+      if (photo.applePhotoId === "marker") {
+        await markerDownload;
+        if (firstFails) throw firstFailure;
+        return new Response(`marker-${sourceAlbumId}`);
+      }
+      const response = await download(photo);
+      if (photo.applePhotoId !== "first-product") return response;
+      const read = response.arrayBuffer.bind(response);
+      return Object.assign(response, {
+        async arrayBuffer() {
+          const bytes = await read();
+          secondFinished = true;
+          if (secondFails) throw secondFailure;
+          return bytes;
+        },
+      });
+    };
+
+    const outcome = downloadAndGroupSnapshot(deps, importRunId);
+    const settled = outcome.catch(() => undefined);
+    try {
+      await vi.waitFor(() => expect(secondFinished).toBe(true));
+      expect(started).toEqual(["marker", "first-product"]);
+      expect(await deps.repo.listAssetsForAlbum(sourceAlbumId)).toEqual([]);
+      expect(started).toEqual(["marker", "first-product"]);
+
+      releaseMarker();
+      if (firstFails) {
+        await expect(outcome).rejects.toBe(firstFailure);
+        expect(await deps.repo.listAssetsForAlbum(sourceAlbumId)).toEqual([]);
+        expect(putAsset).not.toHaveBeenCalled();
+      } else if (secondFails) {
+        await expect(outcome).rejects.toBe(secondFailure);
+        const stored = await deps.repo.listAssetsForAlbum(sourceAlbumId);
+        expect(stored.map(row => row.applePhotoId)).toEqual(["marker"]);
+        expect(stored[0]?.r2Key).toMatch(/^assets\//);
+        expect(putAsset).toHaveBeenCalledTimes(1);
+      } else {
+        const result = await outcome;
+        expect(result.checkpointPosition).toBe(3);
+        expect(result.pendingGroups[0]?.attachablePhotos.map(photo => photo.applePhotoId))
+          .toEqual(["first-product", "last-product"]);
+        const stored = await deps.repo.listAssetsForAlbum(sourceAlbumId);
+        expect(stored.map(row => row.applePhotoId)).toEqual(["marker", "first-product", "last-product"]);
+      }
+    } finally {
+      releaseMarker();
+      await settled;
+    }
+  });
+
   it("skips photos already recorded for this album from a previous run", async () => {
     const sourceAlbumId = `album-${crypto.randomUUID()}`;
     const previousRunId = crypto.randomUUID();
