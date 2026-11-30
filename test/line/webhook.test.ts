@@ -70,13 +70,13 @@ it("claims, ignores, and audits a disallowed group once", async () => {
   expect(d.audit.record).toHaveBeenCalledWith(expect.objectContaining({ action: "line_disallowed_group" }));
 });
 
-it("deduplicates before profile lookup and command execution", async () => {
+it("deduplicates help before replying", async () => {
   const d = deps();
   vi.mocked(d.repo.claimEvent).mockResolvedValueOnce(true).mockResolvedValueOnce(false);
 
   await processLineEvents([event, event], d);
 
-  expect(d.line.getGroupMemberProfile).toHaveBeenCalledTimes(1);
+  expect(d.line.getGroupMemberProfile).not.toHaveBeenCalled();
   expect(d.line.sendReplyMessages).toHaveBeenCalledTimes(1);
 });
 
@@ -84,9 +84,29 @@ it("releases the event claim when command processing throws", async () => {
   const d = deps();
   vi.mocked(d.line.getGroupMemberProfile).mockRejectedValueOnce(new Error("LINE unavailable"));
 
-  await expect(processLineEvents([event], d)).rejects.toThrow("LINE unavailable");
+  const sale = { ...event, message: { ...event.message, text: "/soldout A-1 ราคา 100" } };
+  await expect(processLineEvents([sale], d)).rejects.toThrow("LINE unavailable");
 
   expect(d.repo.releaseEvent).toHaveBeenCalledWith("evt-1");
+});
+
+it.each([
+  ["/help", "คำสั่งที่ใช้ได้"],
+  ["/search A-1", "A-1"],
+])("delivers %s while the LINE profile API is unavailable", async (command, expected) => {
+  const d = deps();
+  vi.mocked(d.line.getGroupMemberProfile).mockRejectedValue(new Error("LINE profile unavailable"));
+  vi.mocked(d.inventory.findByProductId).mockResolvedValue({
+    recordId: "rec1", productId: "A-1", uploadDate: null, airtableUrl: "https://airtable/r",
+    inventoryStatus: "In", soldPrice: null, soldAt: null, soldBy: null,
+  });
+
+  await processLineEvents([{ ...event, message: { ...event.message, text: command } }], d);
+
+  expect(d.line.sendReplyMessages).toHaveBeenCalledWith("reply-1", [
+    expect.objectContaining({ type: "flex", altText: expect.stringContaining(expected) }),
+  ]);
+  expect(d.line.getGroupMemberProfile).not.toHaveBeenCalled();
 });
 
 it("passes source and applying webhook IDs into soldout lifecycle", async () => {

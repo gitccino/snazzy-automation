@@ -94,11 +94,11 @@ export async function prepareLineReply(
       return parsed.code === "unknown_command"
         ? null
         : { kind: "text", text: parseErrorText(parsed.code) };
-    const actor = await actorFor(event, deps.line);
     if (parsed.command.type !== "soldout" && parsed.command.type !== "revert") {
       const reply = await handleReadOnlyCommand(parsed.command, deps, event.webhookEventId);
       return typeof reply === "string" ? { kind: "text", text: reply } : reply;
     }
+    const actor = await actorFor(event, deps.line);
     return parsed.command.type === "soldout"
       ? prepareSoldout(
           parsed.command,
