@@ -177,10 +177,33 @@ export async function downloadAndGroupSnapshot(
     ),
   );
   const groupingPhotos: GroupingPhoto[] = [];
-  for (const photo of sortedEligiblePhotos) {
+  const downloadBytes = async (photo: SourcePhoto) =>
+    (await deps.imageSource.download(photo)).arrayBuffer();
+  let lookahead: { index: number; bytes: Promise<ArrayBuffer> } | undefined;
+  for (const [index, photo] of sortedEligiblePhotos.entries()) {
     const asset = assetsByApplePhotoId.get(photo.applePhotoId) ?? null;
     let bytes: ArrayBuffer | undefined;
-    const loadBytes = async () => bytes ??= await (await deps.imageSource.download(photo)).arrayBuffer();
+    const loadBytes = async () => {
+      if (bytes !== undefined) return bytes;
+      const selected = lookahead?.index === index ? lookahead : undefined;
+      if (selected) lookahead = undefined;
+      const downloading = selected?.bytes ?? downloadBytes(photo);
+      if (asset === null && lookahead === undefined) {
+        for (let nextIndex = index + 1; nextIndex < sortedEligiblePhotos.length; nextIndex++) {
+          const nextPhoto = sortedEligiblePhotos[nextIndex]!;
+          if (nextPhoto.applePhotoId === photo.applePhotoId) break;
+          const nextAsset = assetsByApplePhotoId.get(nextPhoto.applePhotoId);
+          if (nextAsset?.r2Key === null) break;
+          if (nextAsset) continue;
+          const nextBytes = downloadBytes(nextPhoto);
+          // Observe speculative failures now and throw only when their ordered slot is reached.
+          void nextBytes.catch(() => undefined);
+          lookahead = { index: nextIndex, bytes: nextBytes };
+          break;
+        }
+      }
+      return bytes = await downloading;
+    };
     const markerKind = asset?.markerKind ?? await deps.marker.detect(await loadBytes());
     if (markerKind === "product_start") {
       ignoring = false;
