@@ -104,3 +104,24 @@ it('reconstructs no-group evidence from the original scan and album assets, reje
   await db.prepare('UPDATE import_runs SET grouping_evidence_json=? WHERE id=?').bind(JSON.stringify({ignoredGroupCount:1,orphanRange:null,checkpointPosition:1}),id).run();
   expect(await read()).toBeNull();
 });
+
+it("reconstructs an exclusive cutoff from saved evidence using equivalent timestamps", async () => {
+  const repo = await import('../../src/db/import-repository');
+  const db = testEnv().DB, id = crypto.randomUUID(), album = crypto.randomUUID();
+  const context = JSON.stringify({replyGroupId:'owner'});
+  const scan = ["2026-11-26T06:59:59.999Z", "2026-11-26T07:00:00Z", "2026-11-26T14:00:00+07:00",
+    null, "invalid", "2026-11-26T07:00:00.001Z"].map((captureAt, position) => ({
+    applePhotoId: String(position), captureAt, position, mediaType: "image/jpeg",
+  }));
+  const orphanRange = { firstApplePhotoId: "5", lastApplePhotoId: "5", count: 1 };
+  const facts = { version: 1, savedCheckpoint: null, firstImportCutoffDate: "2026-11-26T07:00:00.000Z",
+    captureCutoffMode: "exclusive", ignoredGroupCount: 0, orphanRange, checkpointPosition: 5 };
+  await db.prepare("INSERT INTO import_runs(id,source_album_id,trigger,status,started_at,settings_context_json,scan_evidence_json,grouping_evidence_json) VALUES(?,?,'line','running','now',?,?,?)").bind(id,album,context,JSON.stringify(scan),JSON.stringify(facts)).run();
+  await repo.claimImportVerification(db,{runId:id,albumId:album,workflowId:importWorkflowId(id),groupId:'owner',contextJson:context});
+  await db.prepare("INSERT INTO photo_assets(id,source_album_id,apple_photo_id,content_hash,position,is_marker,marker_kind,import_run_id,created_at) VALUES(?,?,'5','hash',5,0,'none',?,'now')").bind(crypto.randomUUID(),album,id).run();
+  const read = () => repo.readImportVerificationGroupingCandidate(db,id,`import-verification-${id}`);
+  expect(await read()).toMatchObject({ captureCutoffMode: "exclusive", orphanRange, checkpointPosition: 5 });
+  const { captureCutoffMode: _mode, ...previousFacts } = facts;
+  await db.prepare("UPDATE import_runs SET grouping_evidence_json=? WHERE id=?").bind(JSON.stringify(previousFacts),id).run();
+  expect(await read()).toBeNull(); // Inclusive legacy evidence would also require the exact cutoff photo.
+});

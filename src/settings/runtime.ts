@@ -15,6 +15,8 @@ export function toRuntimeSettings(
   return {
     ...(s.AIRTABLE_PRODUCT_FIELD_MAP ? {airtableProductFieldMap:s.AIRTABLE_PRODUCT_FIELD_MAP} : {}),
     icloudAlbums: s.ICLOUD_ALBUMS,
+    ...(s.ICLOUD_ACTIVE_SOURCE_ID ? { activeICloudSourceId: s.ICLOUD_ACTIVE_SOURCE_ID } : {}),
+    ...(s.ICLOUD_IMPORT_CUTOFFS ? { icloudImportCutoffs: s.ICLOUD_IMPORT_CUTOFFS } : {}),
     airtableMessengerDeliveriesTableId: s.AIRTABLE_MESSENGER_DELIVERIES_TABLE_ID,
     messengerCompletionUserIds: s.MESSENGER_COMPLETION_USER_IDS,
     timeZone: "Asia/Bangkok",

@@ -50,3 +50,19 @@ it("verifies signed Access JWTs and rejects absent, forged, expired, wrong-audie
   ])
     await expect(requireAccess(request(token), env, fetcher)).rejects.toThrow();
 });
+
+it("rejects signed-out album actions before calling the automation Worker", async () => {
+  const { default: worker } = await import("../worker/index");
+  const env = {
+    ACCESS_TEAM_DOMAIN: "snazzy-test.cloudflareaccess.com",
+    ACCESS_AUD: "settings-audience",
+    SETTINGS_ORIGIN: "https://settings.example",
+  } as Parameters<typeof worker.fetch>[1];
+  for (const action of ["inspect", "edit", "switch", "cutoff"]) {
+    const res = await worker.fetch(new Request(`https://settings.example/api/settings/icloud-albums/${action}`, {
+      method: "POST", headers: { origin: env.SETTINGS_ORIGIN, "content-type": "application/json" }, body: "{}",
+    }), env);
+    expect(res.status).toBe(401);
+    await expect(res.json()).resolves.toEqual({ ok: false, code: "unauthorized" });
+  }
+});

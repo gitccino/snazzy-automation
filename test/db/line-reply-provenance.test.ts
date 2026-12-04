@@ -8,7 +8,7 @@ it('records proven ingress only on the initial insert and never upgrades legacy 
   const id = crypto.randomUUID(), legacy = crypto.randomUUID();
   const identity = {groupId:'C1', operation:'{"type":"upload"}', workflowId:'workflow', receivedAt:'2026-11-20T00:00:00Z'};
   const reply = {kind:'text' as const, text:'saved'};
-  for (const eventId of [id, legacy]) await db.prepare('INSERT INTO line_command_ingress VALUES (?, ?, ?, ?, ?)').bind(eventId, identity.groupId, identity.operation, identity.workflowId, identity.receivedAt).run();
+  for (const eventId of [id, legacy]) await db.prepare('INSERT INTO line_command_ingress(event_id, group_id, operation, workflow_id, received_at) VALUES (?, ?, ?, ?, ?)').bind(eventId, identity.groupId, identity.operation, identity.workflowId, identity.receivedAt).run();
   await repo.saveEventReply(id, reply, identity);
   await repo.saveEventReply(legacy, reply);
   await repo.saveEventReply(legacy, {kind:'text', text:'replacement'}, identity);

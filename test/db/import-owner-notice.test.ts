@@ -8,7 +8,7 @@ it('repairs one owned saved early notice atomically and rejects replay and chang
   const key=JSON.stringify(['import',run,1,1,'terminal']);
   await db.prepare("INSERT INTO import_runs(id,source_album_id,trigger,status,started_at,settings_context_json) VALUES(?, 'album','line','start_failed','2026-11-20T00:00:00Z',?)").bind(run,context).run();
   await db.prepare("INSERT INTO product_groups(id,import_run_id,ordinal,group_hash,state,first_photo_id,last_photo_id,created_at,updated_at) VALUES(?,?,0,?,'failed','a','b','now','now')").bind(group,run,group).run();
-  await db.prepare("INSERT INTO line_command_ingress VALUES('event','owner','{\"type\":\"upload\"}',?,'now')").bind(run).run();
+  await db.prepare("INSERT INTO line_command_ingress(event_id, group_id, operation, workflow_id, received_at) VALUES ('event','owner','{\"type\":\"upload\"}',?,'now')").bind(run).run();
   await db.prepare("INSERT INTO workflow_feedback(kind,run_id,generation,notification_cycle,group_id,context_json,stage,event_id,failure_code) VALUES('import',?,1,1,'owner',?,'settings-context','event','setup_failed')").bind(run,context).run();
   await db.prepare("INSERT INTO workflow_feedback_results(kind,run_id,generation,notification_cycle,revision,result_key,outcome_json,group_id) VALUES('import',?,1,1,0,?,?,'owner')").bind(run,key,JSON.stringify({stage:'settings-context',failureCode:'setup_failed',action:'verify',outcome:'unconfirmed',eventId:'event',resultKey:key,references:{notice:'early_setup'}})).run();
   const input={runId:run,ownerGroupId:'owner',baseId:'base',tableId:'table',actor:'operator',reason:'reviewed'};

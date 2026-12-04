@@ -6,6 +6,7 @@ import { z } from "zod";
 import { loadSettingsSnapshot } from "../settings/runtime";
 import { createSequenceRepository } from "../db/sequence-repository";
 import type { Env, Fetcher } from "../env";
+import { resolveICloudSource } from "../settings/icloud-source";
 import { createICloudClient } from "../icloud/client";
 import { createAssetStore } from "../import/asset-store";
 import {
@@ -491,9 +492,8 @@ export async function createSetupExternalProbes(
         throw new Error(`Anthropic returned unexpected model ${model.id}`);
     },
     async verifyICloudSnapshotAccess() {
-      if (!env.ICLOUD_SHARED_ALBUM_TOKEN)
-        throw new Error("ICLOUD_SHARED_ALBUM_TOKEN missing");
-      const imageSource = createICloudClient(env.ICLOUD_SHARED_ALBUM_TOKEN, fetcher);
+      const source = await resolveICloudSource(env, config);
+      const imageSource = createICloudClient(source.input, fetcher);
       return (await imageSource.getSnapshot()).photos.length;
     },
   };
@@ -670,7 +670,6 @@ export async function runSetupChecks(
   checks.push(
     await check("icloud_phase_zero", async () => {
       const count = await probes.verifyICloudSnapshotAccess();
-      if (count <= 0) throw new Error("iCloud album has no photos");
       return `${count} iCloud photos visible`;
     }),
   );

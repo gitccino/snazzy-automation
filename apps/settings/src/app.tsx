@@ -2,6 +2,8 @@ import { Accordion } from "@base-ui/react/accordion";
 import { Switch } from "@base-ui/react/switch";
 import { AlertDialog } from "@base-ui/react/alert-dialog";
 import { ProductNumber } from "./components/product-number";
+import { BangkokCutoffPicker } from "./components/date-time-picker";
+import { ICloudAlbums, ManagedCutoff } from "./components/icloud-albums";
 import { ThemePicker } from "./components/theme-picker";
 import React, { useEffect, useRef, useState } from "react";
 import {
@@ -10,7 +12,7 @@ import {
   type SettingsView,
   type StoredSettings,
 } from "../../../src/settings/schema";
-import { claudeModels, fields, fromBangkok, sections, toBangkok, type Field } from "./fields";
+import { claudeModels, fields, sections, type Field } from "./fields";
 import {
   FloatingLabelInput,
   FloatingLabelSelect,
@@ -74,7 +76,9 @@ export function App() {
   const [draft, setDraft] = useState<StoredSettings | null>(null);
   const [section, setSection] = useState<SettingsSection>("connections");
   const [search, setSearch] = useState("");
-  const [showSystem, setShowSystem] = useState(false);
+  const [extraPage, setExtraPage] = useState<"system" | "albums" | null>(null);
+  const [albumDirty, setAlbumDirty] = useState(false);
+  const [cutoffDirty, setCutoffDirty] = useState(false);
   const [openConnections, setOpenConnections] = useState<string[]>([]);
   const [error, setError] = useState("");
   const [statuses, setStatuses] = useState<
@@ -124,7 +128,22 @@ export function App() {
           JSON.stringify(view.record.settings[f.key]),
       );
 
-  const anyDirty = numberDirty || (Object.keys(sections) as SettingsSection[]).some(dirty);
+  const anyDirty = numberDirty || albumDirty || cutoffDirty || (Object.keys(sections) as SettingsSection[]).some(dirty);
+
+  function acceptAlbumSettings(next: SettingsView) {
+    setDraft(current => {
+      const updated = { ...next.record.settings };
+      if (current && view) {
+        for (const { key } of fields) {
+          if (key === "FIRST_IMPORT_CUTOFF_DATE" && updated.ICLOUD_ACTIVE_SOURCE_ID) continue;
+          if (JSON.stringify(current[key]) !== JSON.stringify(view.record.settings[key]))
+            (updated as Record<string, unknown>)[key] = current[key];
+        }
+      }
+      return updated;
+    });
+    setView(next);
+  }
 
   function requestReload() {
     if (!anyDirty) {
@@ -261,10 +280,16 @@ export function App() {
       .includes(search.toLowerCase()),
   );
 
+  const normalizedSearch = search.trim().toLowerCase();
+  const albumMatches = !!normalizedSearch && "icloud albums shared photo mapping".includes(normalizedSearch);
+  const showAlbums = extraPage === "albums" || albumMatches;
+  const cutoffMatches = "photo cutoff first_import_cutoff_date bangkok time".includes(normalizedSearch);
+  const managedSource = view?.record.settings.ICLOUD_ACTIVE_SOURCE_ID;
+
   const numberingMatches = "next product number product numbering counter".includes(search.trim().toLowerCase());
 
   const shown = (Object.keys(sections) as SettingsSection[]).filter((s) =>
-    search ? matching.some((f) => f.section === s) || (s === "import" && numberingMatches) : !showSystem && s === section,
+    search ? matching.some((f) => f.section === s) || (s === "import" && numberingMatches) : !extraPage && s === section,
   );
 
   const changedAirtable =
@@ -293,39 +318,8 @@ export function App() {
     }
 
     if (field.key === "FIRST_IMPORT_CUTOFF_DATE") {
-      return (
-        <div className="cutoff-control">
-          <FloatingLabelInput
-            id={id}
-            label={field.label}
-            type="datetime-local"
-            alwaysUp={true}
-            ariaDescribedBy={describedBy}
-            ariaInvalid={!!fieldErrors[id]}
-            value={toBangkok(value as string | null)}
-            onChange={(nextVal) => {
-              try {
-                change(field.key, fromBangkok(nextVal));
-              } catch (err) {
-                setError((err as Error).message);
-              }
-            }}
-          />
-          <label className="check cutoff-check">
-            <input
-              type="checkbox"
-              checked={value === null}
-              onChange={(e) =>
-                change(
-                  field.key,
-                  e.target.checked ? null : new Date().toISOString(),
-                )
-              }
-            />
-            <span>No cutoff</span>
-          </label>
-        </div>
-      );
+      return <BangkokCutoffPicker id={id} label={field.label} value={value as string | null}
+        describedBy={describedBy} onChange={cutoff => change(field.key, cutoff)} />;
     }
 
     if (field.key === "CLAUDE_MODEL") {
@@ -407,6 +401,7 @@ export function App() {
   }
 
   function renderField(field: Field) {
+    if (managedSource && field.key === "FIRST_IMPORT_CUTOFF_DATE") return null;
     return (
       <div className="field" key={field.key}>
         <div className="field-meta">
@@ -431,21 +426,28 @@ export function App() {
       <div className="workspace-body">
       <aside className="sidebar">
         <div className="toolbar-search">
-          <FloatingLabelInput label="Search settings" type="search" value={search} onChange={value => { setSearch(value); setShowSystem(false); }}
+          <FloatingLabelInput label="Search settings" type="search" value={search} onChange={value => { setSearch(value); setExtraPage(null); }}
             trailing={search ? <button className="search-clear" aria-label="Clear search" onClick={() => setSearch("")}>×</button> : undefined} />
         </div>
         <nav aria-label="Settings sections" className="sidebar-nav">
           {(Object.entries(sections) as [SettingsSection, string][]).map(([key, label]) => (
-            <button key={key} type="button" aria-label={label} aria-current={section === key && !search && !showSystem ? "page" : undefined}
-              className={section === key && !search && !showSystem ? "active" : ""}
-              onClick={() => { setSection(key); setSearch(""); setShowSystem(false); }}>
+            <button key={key} type="button" aria-label={label} aria-current={section === key && !search && !extraPage ? "page" : undefined}
+              className={section === key && !search && !extraPage ? "active" : ""}
+              onClick={() => { setSection(key); setSearch(""); setExtraPage(null); }}>
               <SectionIcon section={key} /><span>{label}</span>
-              {(dirty(key) || (key === "import" && numberDirty)) && <span className="dirty-dot" aria-label="Unsaved changes" />}
+              {(dirty(key) || (key === "import" && (numberDirty || cutoffDirty))) && <span className="dirty-dot" aria-label="Unsaved changes" />}
             </button>
           ))}
-          <button type="button" aria-current={showSystem && !search ? "page" : undefined}
-            className={showSystem && !search ? "active" : ""}
-            onClick={() => { setShowSystem(true); setSearch(""); }}>
+          <button type="button" aria-current={extraPage === "albums" ? "page" : undefined}
+            className={extraPage === "albums" ? "active" : ""}
+            onClick={() => { setExtraPage("albums"); setSearch(""); }}>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="9" r="1.5"/><path d="m3 17 5-4 4 3 4-5 5 5"/></svg>
+            <span>iCloud Albums</span>
+            {albumDirty && <span className="dirty-dot" aria-label="Unsaved changes" />}
+          </button>
+          <button type="button" aria-current={extraPage === "system" && !search ? "page" : undefined}
+            className={extraPage === "system" && !search ? "active" : ""}
+            onClick={() => { setExtraPage("system"); setSearch(""); }}>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7v2"/></svg>
             <span>System details</span>
           </button>
@@ -453,7 +455,7 @@ export function App() {
       </aside>
       <main className="main-stage" id="settings-content">
         {import.meta.env.DEV && <p className="preview-note">Sample workspace. Changes here won’t affect your inventory.</p>}
-        {search && <div className="search-heading"><h1>Search results</h1><p>{matching.length + (numberingMatches ? 1 : 0)} settings matching “{search}”</p></div>}
+        {search && <div className="search-heading"><h1>Search results</h1><p>{matching.length + Number(numberingMatches) + Number(albumMatches)} settings matching “{search}”</p></div>}
         <p
           ref={statusRef}
           tabIndex={-1}
@@ -496,7 +498,7 @@ export function App() {
           </div>
         )}
 
-        {view && draft && shown.length === 0 && !showSystem && (
+        {view && draft && shown.length === 0 && !extraPage && !showAlbums && (
           <Card className="empty">
             <h2>No settings found</h2>
             <p>Try “template”, “groups”, or a technical key.</p>
@@ -675,14 +677,22 @@ export function App() {
             </Card>
           ))}
 
-        {view && <div hidden={showSystem || (search ? !numberingMatches : section !== "import")}>
+        {view && <div hidden={!showAlbums}>
+          <ICloudAlbums key={reloadGeneration} view={view} onSaved={acceptAlbumSettings}
+            onReload={requestReload} onDirty={setAlbumDirty} />
+        </div>}
+        {view && managedSource && <div hidden={!!extraPage || (search ? !cutoffMatches : section !== "import")}>
+          <ManagedCutoff key={`${managedSource}:${reloadGeneration}`} view={view} onSaved={acceptAlbumSettings}
+            onReload={requestReload} onDirty={setCutoffDirty} />
+        </div>}
+        {view && <div hidden={!!extraPage || (search ? !numberingMatches : section !== "import")}>
           <ProductNumber key={reloadGeneration} current={view.nextProductNumber} revision={view.record.revision}
             onDirty={setNumberDirty}
             onSaved={value => setView(current => current ? { ...current, nextProductNumber: value } : current)}
             onReload={requestReload} />
         </div>}
 
-        {view && showSystem && (
+        {view && extraPage === "system" && (
           <section className="system-details" aria-labelledby="system-title">
             <h1 id="system-title" className="ui-card-title">System details</h1>
             <p className="ui-card-description">Managed by the owner.</p>

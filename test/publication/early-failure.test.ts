@@ -9,7 +9,7 @@ it('uses the current trusted restart binding and holds ambiguous or foreign owne
   const workflowId = publicationWorkflowId(runId, 1), operation = JSON.stringify({type:'docs'});
   await env.DB.prepare("INSERT INTO publication_jobs(publication_run_id,state,correlation_id,created_at,updated_at,notification_cycle,settings_context_json) VALUES (?,'locked',?,'now','now',2,?)").bind(runId,workflowId,JSON.stringify({replyGroupId:group})).run();
   for (const [id, cycle] of [[old,1],[current,2]] as const) {
-    await env.DB.prepare('INSERT INTO line_command_ingress VALUES (?,?,?,?,?)').bind(id,group,operation,await lineCommandWorkflowId(id),'now').run();
+    await env.DB.prepare('INSERT INTO line_command_ingress(event_id, group_id, operation, workflow_id, received_at) VALUES (?,?,?,?,?)').bind(id,group,operation,await lineCommandWorkflowId(id),'now').run();
     await env.DB.prepare("INSERT INTO publication_regeneration_events(event_id,publication_run_id,generation,notification_cycle,workflow_id,action,job_json,group_id,ingress_operation) VALUES (?,?,1,?,?,'restart','{}',?,?)").bind(id,runId,cycle,workflowId,group,operation).run();
   }
   const error = new Error('private setup detail');
@@ -49,7 +49,7 @@ it('repairs an interrupted setup notice through a later eligible LINE event', as
   const env = {...testEnv(),...createTestEnv()} as any, runId=crypto.randomUUID(), group='CtestGroup', eventId=crypto.randomUUID();
   const workflowId=publicationWorkflowId(runId,1), operation=JSON.stringify({type:'docs'});
   await env.DB.prepare("INSERT INTO publication_jobs(publication_run_id,state,correlation_id,created_at,updated_at,notification_cycle,settings_context_json) VALUES (?,'locked',?,'now','now',1,?)").bind(runId,workflowId,JSON.stringify({replyGroupId:group})).run();
-  await env.DB.prepare('INSERT INTO line_command_ingress VALUES (?,?,?,?,?)').bind(eventId,group,operation,await lineCommandWorkflowId(eventId),'now').run();
+  await env.DB.prepare('INSERT INTO line_command_ingress(event_id, group_id, operation, workflow_id, received_at) VALUES (?,?,?,?,?)').bind(eventId,group,operation,await lineCommandWorkflowId(eventId),'now').run();
   await env.DB.prepare("INSERT INTO publication_regeneration_events(event_id,publication_run_id,generation,notification_cycle,workflow_id,action,job_json,group_id,ingress_operation) VALUES (?,?,1,1,?,'restart','{}',?,?)").bind(eventId,runId,workflowId,group,operation).run();
   await env.DB.exec("CREATE TRIGGER fail_early_docs_outbox BEFORE INSERT ON line_result_outbox BEGIN SELECT RAISE(FAIL, 'injected'); END");
   const step={do:async(name:string,...args:any[])=>{if(name==='settings-context')throw new Error('private setup detail');return args.at(-1)();}};
@@ -74,7 +74,7 @@ it('uses trusted binding to record an identity lookup failure', async () => {
   const env=testEnv(), runId=crypto.randomUUID(), group=crypto.randomUUID(), eventId=crypto.randomUUID();
   const workflowId=publicationWorkflowId(runId,1), operation=JSON.stringify({type:'docs'});
   await env.DB.prepare("INSERT INTO publication_jobs(publication_run_id,state,correlation_id,created_at,updated_at,notification_cycle,settings_context_json) VALUES (?,'locked',?,'now','now',1,?)").bind(runId,workflowId,JSON.stringify({replyGroupId:group})).run();
-  await env.DB.prepare('INSERT INTO line_command_ingress VALUES (?,?,?,?,?)').bind(eventId,group,operation,await lineCommandWorkflowId(eventId),'now').run();
+  await env.DB.prepare('INSERT INTO line_command_ingress(event_id, group_id, operation, workflow_id, received_at) VALUES (?,?,?,?,?)').bind(eventId,group,operation,await lineCommandWorkflowId(eventId),'now').run();
   await env.DB.prepare("INSERT INTO publication_regeneration_events(event_id,publication_run_id,generation,notification_cycle,workflow_id,action,job_json,group_id,ingress_operation) VALUES (?,?,1,1,?,'restart','{}',?,?)").bind(eventId,runId,workflowId,group,operation).run();
   const error=new Error('identity lookup failed');
   const step={do:async(name:string,...args:any[])=>name==='settings-context'?{}:name==='notification-identity'?Promise.reject(error):args.at(-1)()};

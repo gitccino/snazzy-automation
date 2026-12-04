@@ -12,6 +12,10 @@ it('uses exact saved product, record and captured target before date mapping', a
  expect(await lookupProductAlbum(db,{...target,baseId:'other'},product,albums)).toMatchObject({basis:'date',albums:[albums[1]]});
  expect(await lookupProductAlbum(db,target,{...product,recordId:'other'},albums)).toMatchObject({basis:'date'});
  expect(await lookupProductAlbum(db,target,product,[albums[1]!])).toEqual({status:'unknown'});
+ const canonical = { ...albums[0]!, sourceAlbumId: "verified-album32", sourceAliases: ["album32"],
+   startDate: "2026-02-01", endDate: "2026-04-30" };
+ expect(await lookupProductAlbum(db,target,product,[canonical])).toMatchObject({basis:'source',albums:[canonical]});
+ expect(await lookupProductAlbum(db,target,{...product,recordId:'other'},[canonical])).toMatchObject({basis:'date',albums:[canonical]});
 });
 it('contains dependency errors and does not expose them or guess from the date',async()=>{
  const db={prepare(){throw new Error('secret-provider-body')}} as unknown as D1Database;
@@ -38,4 +42,29 @@ it('wires real command dependencies to the captured registry and preserves a pro
  expect(failure).toContain('ตรวจสอบอัลบั้ม iCloud ไม่สำเร็จ');
  expect(failure).toContain('เปิดใน Airtable');
  expect(failure).not.toContain('sensitive');
+});
+
+it("checks all recorded sources before resolving ambiguous aliases", async () => {
+  const db = testEnv().DB;
+  const productId = "A-42424242";
+  const recordId = crypto.randomUUID();
+  const groupingContext = JSON.stringify({settings:{config:{airtableBaseId:target.baseId,airtableProductsTableId:target.tableId}}});
+  // Simulate ambiguous provenance in a restored database without the current uniqueness index.
+  await db.prepare("DROP INDEX idx_product_groups_product_id").run();
+  try {
+    for (const sourceId of ["A", "A1", "A2", "B"]) {
+      const id = crypto.randomUUID();
+      await db.prepare("INSERT INTO import_runs(id,source_album_id,trigger,status,started_at,settings_context_json) VALUES (?,?,'admin','completed','now',?)")
+        .bind(id, sourceId, groupingContext).run();
+      await db.prepare("INSERT INTO product_groups(id,import_run_id,ordinal,group_hash,state,product_id,airtable_record_id,first_photo_id,last_photo_id,created_at,updated_at) VALUES (?,?,1,?,'succeeded',?,?,'p1','p2','now','now')")
+        .bind(id, id, id, productId, recordId).run();
+    }
+    const canonical = { sourceAlbumId: "A", sourceAliases: ["A1", "A2"], name: "Album A", url: null,
+      startDate: null, endDate: null };
+    expect(await lookupProductAlbum(db, target, { productId, recordId, uploadDate: null }, [canonical]))
+      .toEqual({ status: "unknown" });
+  } finally {
+    await db.prepare("DELETE FROM product_groups WHERE airtable_record_id=?").bind(recordId).run();
+    await db.prepare("CREATE UNIQUE INDEX idx_product_groups_product_id ON product_groups(product_id) WHERE product_id IS NOT NULL").run();
+  }
 });

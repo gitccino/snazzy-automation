@@ -1,11 +1,11 @@
 import { captureOperationContext } from "../settings/runtime";
-import { saveImportContextIfAbsent, parseContext } from "../db/execution-context-repository";
+import { saveImportContextIfAbsent, parseContext, serializeContext } from "../db/execution-context-repository";
 import type { OperationContext } from "../settings/schema";
 import { OperationalError } from "../shared/errors";
 import type { Env } from "../env";
 import { createImportRepository, claimImportVerification, renewImportVerification } from "../db/import-repository";
 import { createSequenceRepository } from "../db/sequence-repository";
-import { deriveSourceAlbumId } from "../icloud/client";
+import { captureICloudImportSource, originalImportSource, resolvePinnedICloudSource } from "../settings/icloud-source";
 import type { ImportWorkflowParams } from "../import/types";
 import { importWorkflowId, newCorrelationId } from "../shared/ids";
 
@@ -38,8 +38,8 @@ export async function handleUploadTrigger(
 async function startImport(
   env: Env,
   trigger: "cron" | "line" | "admin",
-  requestId?: string,
-  context?: OperationContext,
+  requestId: string | undefined,
+  context: OperationContext,
   trustedEventId?: string,
 ): Promise<Response> {
   if (!(await createSequenceRepository(env.DB).isBootstrapped("product_id"))) {
@@ -50,17 +50,15 @@ async function startImport(
   }
   const ids = { next: () => newCorrelationId() };
   const repo = createImportRepository(env.DB, ids, { now: () => new Date() });
-  let sourceAlbumId = await deriveSourceAlbumId(env.ICLOUD_SHARED_ALBUM_TOKEN);
   const importRunId = requestId ?? ids.next();
   const existing =
     requestId === undefined
       ? null
       : await env.DB.prepare(
-          "SELECT status, source_album_id FROM import_runs WHERE id = ?",
+          "SELECT status, source_album_id, settings_context_json FROM import_runs WHERE id = ?",
         )
           .bind(importRunId)
-          .first<{ status: string; source_album_id: string }>();
-  if (existing) sourceAlbumId = existing.source_album_id;
+          .first<{ status: string; source_album_id: string; settings_context_json: string | null }>();
   if (
     existing &&
     existing.status !== "running" &&
@@ -74,6 +72,15 @@ async function startImport(
       return Response.json({ status: "started", importRunId, workflowInstanceId }, { status: 202 });
     throw new OperationalError("workflow_start_failed", "Import Workflow handoff unconfirmed", true);
   }
+  const savedContext = existing ? parseContext(existing.settings_context_json) : null;
+  const selectedContext = savedContext ?? context;
+  const config = selectedContext.settings.config;
+  const source = existing
+    ? originalImportSource(config, existing.source_album_id, selectedContext.importSource)
+    : selectedContext.importSource ?? await captureICloudImportSource(env, config);
+  if (existing || selectedContext.importSource) await resolvePinnedICloudSource(env, source);
+  const sourceAlbumId = source.sourceAlbumId;
+  const pinnedContext = { ...selectedContext, importSource: source };
   // The partial unique index arbitrates concurrent triggers; a preflight read cannot.
   try {
     if (existing?.status === "start_failed") {
@@ -83,7 +90,7 @@ async function startImport(
         .bind(importRunId)
         .run();
     } else if (existing === null) {
-      await repo.createImportRun({ id: importRunId, sourceAlbumId, trigger });
+      await repo.createImportRun({ id: importRunId, sourceAlbumId, trigger, contextJson: serializeContext(pinnedContext) });
     }
   } catch (error) {
     if (await repo.hasRunningImportRun(sourceAlbumId)) {
@@ -160,11 +167,9 @@ async function startImport(
   }
   let uncertainStart = false;
   try {
-    const acceptedContext = await saveImportContextIfAbsent(
-      env.DB,
-      importRunId,
-      context ?? (await captureOperationContext(env, null)),
-    );
+    const acceptedContext = savedContext ?? (existing
+      ? await saveImportContextIfAbsent(env.DB, importRunId, pinnedContext)
+      : pinnedContext);
     const params: ImportWorkflowParams = {
       importRunId,
       sourceAlbumId,

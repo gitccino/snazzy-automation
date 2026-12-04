@@ -88,3 +88,11 @@ Automation version 37db5f37-3356-4048-89c6-615fc745c98e; settings version c077ab
 Settings enablement was rejected by the provider validation gate. A bearer-protected, read-only GET /setup?check=caption-access probe was added and tested (three tests; root typecheck passed), deployed as automation version 7fde442b-3c24-44e0-b502-e20d124a482d. It performs only the Models API lookup with zero retries and returns safe status/category/model metadata; it does not return provider response text, credentials or generate captions.
 
 Live probe returned Anthropic HTTP 401, category authentication, for claude-opus-5. This establishes that the deployed Anthropic credential is rejected; it does not establish whether the key was mistyped, revoked or otherwise invalid. D1 captions remain disabled because validation fails before save. Owner must provide a valid staging ANTHROPIC_API_KEY before retrying. No Google/LINE/admin/asset signing credential changes are required by this result. No provider key was replaced during diagnosis.
+
+## iCloud Albums
+
+The **iCloud Albums** page lists the mapped albums and marks the effective upload source. Edit an album to correct its name or photo-added date range. Connection saves preserve existing mapping IDs, aliases, and links. Use the operator procedure for historical link or identity corrections. Use **Switch album** to verify and activate a different share link while retaining the old mapping. **Import** shows the active album's capture cutoff in Bangkok time. Newly saved cutoffs admit photos captured strictly after the selected instant. The legacy cutoff behavior stays in effect for installations still using the Worker secret.
+
+Before automation rollout, apply migration `0039_line_ingress_import_source.sql` in the matching environment. Deploy the automation Worker before the Settings Worker. Keep Access enforcement and the exact Settings origin in place. The local Vite preview uses synthetic album responses. Enter a sample link ending in `sample-empty` or `sample-populated` to exercise either path.
+
+Managed share links grant access to the album. Keep Settings exports or D1 backups that contain these links restricted. See the [album rotation runbook](album-rotation.md) for the pause, readback, and Shared Album 57 operator cutover.

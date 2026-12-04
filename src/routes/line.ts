@@ -5,6 +5,8 @@ import { sanitizeMessengerEvent } from "../messenger/parser";
 import { createMessengerAirtable } from "../messenger/airtable";
 import { createMessengerRepository } from "../messenger/repository";
 import { loadSettingsSnapshot } from "../settings/runtime";
+import { captureICloudImportSource } from "../settings/icloud-source";
+import { importSourceSchema } from "../settings/schema";
 import { createLineMutationRepository } from "../db/line-mutation-repository";
 import {
   createMutationCoordinator,
@@ -115,16 +117,28 @@ export async function handleLineRoute(
       }
       const id = await lineCommandWorkflowId(event.webhookEventId);
       const operation = JSON.stringify(parsed.command);
-      await env.DB.prepare(`INSERT OR IGNORE INTO line_command_ingress
-        (event_id, group_id, operation, workflow_id, received_at) VALUES (?, ?, ?, ?, ?)`)
-        .bind(event.webhookEventId, event.source.groupId, operation, id, receivedAt).run();
-      const saved = await env.DB.prepare('SELECT group_id, operation, workflow_id, received_at FROM line_command_ingress WHERE event_id=?')
-        .bind(event.webhookEventId).first<{group_id:string; operation:string; workflow_id:string; received_at:string}>();
+      const readIngress = () => env.DB.prepare(
+        "SELECT group_id, operation, workflow_id, received_at, import_source_json FROM line_command_ingress WHERE event_id=?",
+      ).bind(event.webhookEventId).first<{
+        group_id: string; operation: string; workflow_id: string; received_at: string; import_source_json: string | null;
+      }>();
+      let saved = await readIngress();
+      if (!saved) {
+        const source = parsed.command.type === "upload" ? await captureICloudImportSource(env, config) : null;
+        await env.DB.prepare(`INSERT OR IGNORE INTO line_command_ingress
+          (event_id, group_id, operation, workflow_id, received_at, import_source_json)
+          VALUES (?, ?, ?, ?, ?, ?)`)
+          .bind(event.webhookEventId, event.source.groupId, operation, id, receivedAt, source ? JSON.stringify(source) : null).run();
+        saved = await readIngress();
+      }
       if (!saved || saved.group_id !== event.source.groupId || saved.operation !== operation || saved.workflow_id !== id)
         throw new Error('ingress_identity_mismatch');
+      const importSource = saved.import_source_json ? importSourceSchema.parse(JSON.parse(saved.import_source_json)) : undefined;
       try {
         await env.LINE_COMMAND_WORKFLOW.createBatch([{ id, params: {
-          event, receivedAt: saved.received_at, context: { ...context, replyGroupId: event.source.groupId },
+          event, receivedAt: saved.received_at, context: {
+            ...context, replyGroupId: event.source.groupId, ...(importSource ? { importSource } : {}),
+          },
         } }]);
       } catch {
         // A successful lookup proves the deterministic instance already exists.

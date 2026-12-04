@@ -1,3 +1,4 @@
+import { isCaptureEligible } from "../import/capture-cutoff";
 import { computeGroupHash, groupByMarkers } from "../import/grouping";
 import { importWorkflowId } from "../shared/ids";
 import { validateReplyMessages } from "../line/client";
@@ -23,15 +24,21 @@ export interface ProductGroupRow {
 export type ScanPhoto = { applePhotoId: string; position: number; captureAt: string | null; mediaType: "image/jpeg" };
 
 export type GroupingOutcome = { countedIgnoreMarkerIds?: string[]; ignoredGroupCount: number; orphanRange: OrphanRange | null; checkpointPosition: number };
-export type GroupingEvidence = GroupingOutcome & ({ version: 1; savedCheckpoint: number | null; firstImportCutoffDate: string | null } | { version?: never });
+type GroupingInputs = {
+  version: 1;
+  savedCheckpoint: number | null;
+  firstImportCutoffDate: string | null;
+  captureCutoffMode?: "exclusive";
+};
+export type GroupingEvidence = GroupingOutcome & (GroupingInputs | { version?: never });
 
 export interface ImportRepository {
   countedIgnoreMarkerIds(albumId: string, excludeRunId: string): Promise<string[]>;
-  recordGroupingEvidence(id: string, scan: ScanPhoto[], evidence: GroupingOutcome & { version: 1; savedCheckpoint: number | null; firstImportCutoffDate: string | null }): Promise<GroupingEvidence>;
+  recordGroupingEvidence(id: string, scan: ScanPhoto[], evidence: GroupingOutcome & GroupingInputs): Promise<GroupingEvidence>;
   claimImportScan(id: string): Promise<boolean>;
   getImportScan(id: string): Promise<ScanPhoto[] | "incomplete" | null>;
   completeImportScan(id: string, photos: ScanPhoto[]): Promise<void>;
-  createImportRun(input: { id: string; sourceAlbumId: string; trigger: "cron" | "line" | "admin" }): Promise<void>;
+  createImportRun(input: { id: string; sourceAlbumId: string; trigger: "cron" | "line" | "admin"; contextJson?: string }): Promise<void>;
   hasRunningImportRun(sourceAlbumId: string): Promise<boolean>;
   markImportRunStartFailed(id: string): Promise<void>;
   failImportRun(input: {
@@ -162,10 +169,10 @@ export function createImportRepository(db: D1Database, _ids: IdGenerator, clock:
       const result = await db.prepare("UPDATE import_runs SET scan_evidence_json = ? WHERE id = ? AND scan_evidence_json = ?").bind(JSON.stringify(photos), id, '"incomplete"').run();
       if (result.meta.changes !== 1) throw new Error("Import scan claim lost");
     },
-    async createImportRun({ id, sourceAlbumId, trigger }) {
+    async createImportRun({ id, sourceAlbumId, trigger, contextJson }) {
       await db
-        .prepare(`INSERT INTO import_runs (id, source_album_id, trigger, status, started_at) VALUES (?, ?, ?, 'running', ?)`)
-        .bind(id, sourceAlbumId, trigger, clock.now().toISOString())
+        .prepare(`INSERT INTO import_runs (id, source_album_id, trigger, status, started_at, settings_context_json) VALUES (?, ?, ?, 'running', ?, ?)`)
+        .bind(id, sourceAlbumId, trigger, clock.now().toISOString(), contextJson ?? null)
         .run();
     },
 
@@ -526,13 +533,16 @@ export async function readImportVerificationGroupingCandidate(db: D1Database, ru
     .bind(runId, verifierId, importWorkflowId(runId)).first<{source_album_id:string; scan_evidence_json:string; grouping_evidence_json:string}>();
   if (!row) return null;
   const photoSchema = z.object({applePhotoId:z.string().min(1), position:z.number().int().nonnegative(), captureAt:z.string().nullable(), mediaType:z.literal('image/jpeg')});
-  const factsSchema = z.object({version:z.literal(1), savedCheckpoint:z.number().int().nonnegative().nullable(), firstImportCutoffDate:z.string().nullable(), countedIgnoreMarkerIds:z.array(z.string().min(1)).optional(), ignoredGroupCount:z.number().int().nonnegative(), checkpointPosition:z.number().int(), orphanRange:z.object({firstApplePhotoId:z.string(),lastApplePhotoId:z.string(),count:z.number().int().positive()}).nullable()});
+  const factsSchema = z.object({version:z.literal(1), savedCheckpoint:z.number().int().nonnegative().nullable(), firstImportCutoffDate:z.string().nullable(), captureCutoffMode:z.literal("exclusive").optional(), countedIgnoreMarkerIds:z.array(z.string().min(1)).optional(), ignoredGroupCount:z.number().int().nonnegative(), checkpointPosition:z.number().int(), orphanRange:z.object({firstApplePhotoId:z.string(),lastApplePhotoId:z.string(),count:z.number().int().positive()}).nullable()});
   let scan: z.infer<typeof photoSchema>[], facts: z.infer<typeof factsSchema>;
   try { scan = z.array(photoSchema).nonempty().parse(JSON.parse(row.scan_evidence_json)); facts = factsSchema.parse(JSON.parse(row.grouping_evidence_json)); } catch { return null; }
   if (new Set(scan.map(p => p.applePhotoId)).size !== scan.length || new Set(scan.map(p => p.position)).size !== scan.length) return null;
   const checkpoint = await db.prepare('SELECT last_position FROM import_checkpoints WHERE source_album_id=?').bind(row.source_album_id).first<{last_position:number}>();
   if ((checkpoint?.last_position ?? null) !== facts.savedCheckpoint) return null;
-  const eligible = scan.filter(p => facts.firstImportCutoffDate === null || (p.captureAt !== null && p.captureAt >= facts.firstImportCutoffDate)).sort((a,b) => a.position-b.position);
+  const cutoff = facts.firstImportCutoffDate === null
+    ? null
+    : { instant: facts.firstImportCutoffDate, mode: facts.captureCutoffMode ?? "legacy-inclusive" as const };
+  const eligible = scan.filter(photo => isCaptureEligible(photo.captureAt, cutoff)).sort((a,b) => a.position-b.position);
   const photos = [];
   const countedBefore = new Set(await countedIgnoreMarkerIds(db, row.source_album_id, runId));
   const countedIds: string[] = [];

@@ -1,7 +1,7 @@
 import { productFieldMapSchema } from '../shared/product-field-map';
 import { z } from "zod";
 import { albumRegistrySchema } from "../line/album-lookup";
-import { claudeModelSchema, type OperationContext } from "../settings/schema";
+import { claudeModelSchema, iCloudImportCutoffsSchema, importSourceSchema, sourceAlbumIdSchema, type OperationContext } from "../settings/schema";
 
 const id = z.string().trim().min(1);
 const retry = z.union([z.literal(0), z.literal(5)]);
@@ -12,6 +12,8 @@ const contextSchema = z.strictObject({
     config: z.strictObject({
       airtableProductFieldMap: productFieldMapSchema.optional(),
       icloudAlbums: albumRegistrySchema.optional(),
+      activeICloudSourceId: sourceAlbumIdSchema.optional(),
+      icloudImportCutoffs: iCloudImportCutoffsSchema.optional(),
       airtableMessengerDeliveriesTableId: z.string().regex(/^tbl[A-Za-z0-9]+$/).nullable().default(null),
       messengerCompletionUserIds: z.array(z.string().regex(/^U[0-9a-f]{32}$/)).default([]),
       timeZone: z.literal("Asia/Bangkok"),
@@ -39,6 +41,7 @@ const contextSchema = z.strictObject({
     }),
   }),
   replyGroupId: id.nullable(),
+  importSource: importSourceSchema.optional(),
 });
 export function parseContext(json: string | null): OperationContext | null {
   return json === null ? null : contextSchema.parse(JSON.parse(json));
