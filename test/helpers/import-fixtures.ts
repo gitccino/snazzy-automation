@@ -45,7 +45,10 @@ export class MutableBatchSource implements ImageSource {
     const spec = this.specs.find(
       (candidate) => candidate.id === photo.applePhotoId,
     );
-    const label = spec?.markerKind === "ignore_start" ? "ignore" : spec?.isMarker || spec?.markerKind === "product_start" ? "marker" : "product";
+    const label = spec?.markerKind === "recapture_start" ? "recapture"
+      : spec?.markerKind === "ignore_start" ? "ignore"
+      : spec?.isMarker || spec?.markerKind === "product_start" ? "marker"
+      : "product";
     return new Response(
       new TextEncoder().encode(`${label}-${photo.applePhotoId}`),
       { headers: { "content-type": "image/jpeg" } },
@@ -56,7 +59,10 @@ export class MutableBatchSource implements ImageSource {
 export const fakeMarkerDetector: MarkerDetector = {
   async detect(bytes) {
     const label = new TextDecoder().decode(bytes);
-    return label.startsWith("marker-") ? "product_start" : label.startsWith("ignore-") ? "ignore_start" : "none";
+    return label.startsWith("recapture-") ? "recapture_start"
+      : label.startsWith("marker-") ? "product_start"
+      : label.startsWith("ignore-") ? "ignore_start"
+      : "none";
   },
 };
 

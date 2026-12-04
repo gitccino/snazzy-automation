@@ -60,13 +60,14 @@ export function buildImportSummaryMessage(input: ImportSummaryInput): string {
 
 export function buildImportSummaryCard(input: ImportSummaryInput, publicBaseUrl: string): Record<string, unknown> {
   const { result, orphanRange, nowThaiText } = input;
-  const succeeded = result.succeededProductIds.length;
+  const succeededProducts = result.succeededProductIds.length;
+  const succeeded = succeededProducts + (result.succeededRecaptureCount ?? 0);
   const failed = result.failedGroups.filter(failure => failure.errorCode !== "historical_group_unavailable").length;
   const historicalHolds = result.failedGroups.length - failed;
   const needsAttention = failed > 0 || historicalHolds > 0 || orphanRange !== null;
   const title = needsAttention
     ? succeeded > 0 ? "นำเข้าสำเร็จบางรายการ" : failed > 0 ? "นำเข้าไม่สำเร็จ" : historicalHolds > 0 ? "มีรายการเดิมรอตรวจสอบ" : "ยังไม่มีสินค้าที่นำเข้าได้"
-    : succeeded > 0 ? "นำเข้าสินค้าสำเร็จ"
+    : succeededProducts > 0 ? "นำเข้าสินค้าสำเร็จ"
     : result.succeededRecaptureCount ? "บันทึกรูปถ่ายใหม่สำเร็จ" : "ไม่มีสินค้าใหม่ให้นำเข้า";
   const icon = needsAttention ? "alert-v1" : succeeded ? "check-green-v2" : "image-v1";
   const text = (value: string, color = "#2C2C2C", size = "sm") => ({
@@ -97,12 +98,12 @@ export function buildImportSummaryCard(input: ImportSummaryInput, publicBaseUrl:
     contents.push({ ...text(`ข้ามสินค้าซ้ำ ${result.ignoredGroupCount} รายการ`, "#949494"), margin: "lg" });
   }
   if (historicalHolds) contents.push({ ...text(`รายการเดิมรอเจ้าของตรวจสอบ ${historicalHolds} รายการ`, "#949494"), margin: "lg" });
-  if (succeeded) {
+  if (succeededProducts) {
     // ponytail: keep one card compact; paginate if users need full large-run lists in LINE.
     const ids = result.succeededProductIds.slice(0, 40).join(", ");
     contents.push({
       type: "box", layout: "vertical", margin: "xl", spacing: "sm",
-      contents: [text("สินค้าที่นำเข้าแล้ว", "#949494"), text(ids + (succeeded > 40 ? `\nและอีก ${succeeded - 40} รายการ` : ""))],
+      contents: [text("สินค้าที่นำเข้าแล้ว", "#949494"), text(ids + (succeededProducts > 40 ? `\nและอีก ${succeededProducts - 40} รายการ` : ""))],
     });
   }
   if (result.failedGroups.length) {
