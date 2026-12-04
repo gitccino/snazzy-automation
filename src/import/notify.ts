@@ -10,6 +10,8 @@ export interface ImportSummaryInput {
 function failureReason(errorCode: string): string {
   if (errorCode === "historical_group_unavailable") return "ไม่พบภาพกลุ่มเดิมในอัลบั้ม กรุณาให้เจ้าของตรวจสอบ";
   if (errorCode === "confirmed_group_membership_changed") return "ภาพในกลุ่มที่ยืนยันแล้วเปลี่ยนไป กรุณาให้เจ้าของตรวจสอบ";
+  if (errorCode === "recapture_membership_changed") return "รูปถ่ายใหม่ในกลุ่มเดิมเปลี่ยนไป กรุณาให้เจ้าของตรวจสอบ";
+  if (errorCode === "empty_recapture") return "ไม่พบรูปหลังมาร์กเกอร์ถ่ายใหม่ กรุณาเพิ่มรูปแล้วลองอีกครั้ง";
   if (errorCode === "airtable_create_unconfirmed") return "ไม่สามารถยืนยันการสร้างสินค้าใน Airtable กรุณาให้เจ้าของตรวจสอบ";
   if (errorCode === "airtable_rate_limited") return "Airtable จำกัดจำนวนคำขอชั่วคราว";
   if (errorCode === "airtable_verification_failed") return "ข้อมูลหรือภาพสินค้าใน Airtable ยังไม่ครบ";
@@ -42,7 +44,7 @@ export function buildImportSummaryMessage(input: ImportSummaryInput): string {
       const productLabel = failure.productId ?? `อ้างอิง ${failure.groupId}`;
       lines.push(`- ${productLabel}: ${failureReason(failure.errorCode)}`);
     }
-    if (result.failedGroups.some(failure => !["confirmed_group_membership_changed", "airtable_create_unconfirmed", "historical_group_unavailable"].includes(failure.errorCode))) lines.push("รายการที่แก้ไขแล้ว พิมพ์ /upload เพื่อลองใหม่");
+    if (result.failedGroups.some(failure => !["confirmed_group_membership_changed", "recapture_membership_changed", "airtable_create_unconfirmed", "historical_group_unavailable"].includes(failure.errorCode))) lines.push("รายการที่แก้ไขแล้ว พิมพ์ /upload เพื่อลองใหม่");
   }
 
   if (result.ignoredGroupCount) {
@@ -121,7 +123,7 @@ export function buildImportSummaryCard(input: ImportSummaryInput, publicBaseUrl:
         ...(result.failedGroups.length > 10 ? [text(`และอีก ${result.failedGroups.length - 10} รายการที่ต้องตรวจสอบ`, "#949494")] : []),
       ],
     });
-    if (result.failedGroups.some(failure => !["confirmed_group_membership_changed", "airtable_create_unconfirmed", "historical_group_unavailable"].includes(failure.errorCode))) contents.push({ ...text("รายการที่แก้ไขแล้ว พิมพ์ /upload เพื่อลองใหม่", "#949494", "xs"), margin: "xl" });
+    if (result.failedGroups.some(failure => !["confirmed_group_membership_changed", "recapture_membership_changed", "airtable_create_unconfirmed", "historical_group_unavailable"].includes(failure.errorCode))) contents.push({ ...text("รายการที่แก้ไขแล้ว พิมพ์ /upload เพื่อลองใหม่", "#949494", "xs"), margin: "xl" });
   }
   if (orphanRange) {
     contents.push({ ...text(`พบภาพ ${orphanRange.count} ภาพก่อนมาร์กเกอร์แรก\nเพิ่มมาร์กเกอร์ก่อนภาพสินค้า แล้วลอง /upload อีกครั้ง`, "#949494", "xs"), margin: "xl" });

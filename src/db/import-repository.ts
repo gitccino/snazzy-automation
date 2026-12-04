@@ -30,6 +30,11 @@ type GroupingInputs = {
   firstImportCutoffDate: string | null;
   captureCutoffMode?: "exclusive";
 };
+interface GroupPhoto {
+  applePhotoId: string;
+  r2Key: string | null;
+}
+
 export type GroupingEvidence = GroupingOutcome & (GroupingInputs | { version?: never });
 
 export interface ImportRepository {
@@ -66,7 +71,13 @@ export interface ImportRepository {
   findConfirmedGroup(sourceAlbumId: string, photoIds: string[], kind?: GroupMarkerKind): Promise<ProductGroupRow | null>;
   findConfirmedOverlap(sourceAlbumId: string, groupHash: string, photoIds: string[]): Promise<boolean>;
   listHistoricalHolds(runId: string): Promise<Array<{ groupId: string; productId: string | null; errorCode: string }>>;
-  upsertPendingGroup(input: { id: string; importRunId: string; ordinal: number; groupHash: string; firstPhotoId: string; lastPhotoId: string; photos?: Array<{ applePhotoId: string; r2Key: string | null }> }): Promise<ProductGroupRow>;
+  reconcileRecaptureMembers(input: {
+    groupId: string;
+    importRunId: string;
+    ordinal: number;
+    photos: GroupPhoto[];
+  }): Promise<boolean>;
+  upsertPendingGroup(input: { id: string; importRunId: string; ordinal: number; groupHash: string; firstPhotoId: string; lastPhotoId: string; photos?: GroupPhoto[] }): Promise<ProductGroupRow>;
   claimAirtableCreate(input: { groupId: string; productId: string; baseId: string; tableId: string }): Promise<"acquired" | "existing" | "conflict">;
   setGroupState(id: string, state: ProductGroupState, patch?: Partial<{ productId: string | null; airtableRecordId: string; failureReason: string | null; attemptCount: number }>): Promise<void>;
 }
@@ -401,6 +412,38 @@ export function createImportRepository(db: D1Database, _ids: IdGenerator, clock:
               AND json_extract(origin.settings_context_json,'$.settings.config.airtableProductsTableId')=json_extract(current.settings_context_json,'$.settings.config.airtableProductsTableId'))
         ORDER BY g.created_at, g.id`).bind(runId).all<{groupId: string; productId: string | null; errorCode: string}>();
       return rows.results;
+    },
+
+    async reconcileRecaptureMembers({ groupId, importRunId, ordinal, photos }) {
+      const members = await db.prepare(`SELECT apple_photo_id AS applePhotoId, r2_key AS r2Key
+        FROM product_group_image_members WHERE group_id=? ORDER BY ordinal`)
+        .bind(groupId).all<GroupPhoto>();
+      if (members.results.length === photos.length && members.results.every((member, index) =>
+        member.applePhotoId === photos[index]?.applePhotoId && member.r2Key === photos[index]?.r2Key)) return true;
+
+      const marker = photos[0];
+      const lastPhoto = photos.at(-1);
+      if (!marker || !lastPhoto || photos.length < 2 || members.results.length !== 1) return false;
+
+      const [repaired] = await db.batch([
+        db.prepare(`UPDATE product_groups
+          SET import_run_id=?, ordinal=?, last_photo_id=?, state='pending', failure_reason=NULL, updated_at=?
+          WHERE id=? AND state='failed' AND failure_reason='empty_recapture' AND attempt_count=0
+            AND product_id IS NULL AND airtable_record_id IS NULL AND first_photo_id=? AND last_photo_id=?
+            AND import_run_id<>?
+            AND EXISTS (SELECT 1 FROM import_runs current JOIN import_runs origin
+              ON origin.source_album_id=current.source_album_id
+              WHERE current.id=? AND current.status='running' AND origin.id=product_groups.import_run_id)
+            AND (SELECT count(*) FROM product_group_image_members WHERE group_id=product_groups.id)=1
+            AND EXISTS (SELECT 1 FROM product_group_image_members WHERE group_id=product_groups.id
+              AND ordinal=0 AND apple_photo_id=? AND r2_key IS ?)`)
+          .bind(importRunId, ordinal, lastPhoto.applePhotoId, clock.now().toISOString(), groupId,
+            marker.applePhotoId, marker.applePhotoId, importRunId, importRunId, marker.applePhotoId, marker.r2Key),
+        db.prepare(`INSERT INTO product_group_image_members (group_id, ordinal, apple_photo_id, r2_key)
+          SELECT ?, CAST(key AS INTEGER)+1, json_extract(value,'$.applePhotoId'), json_extract(value,'$.r2Key')
+          FROM json_each(?) WHERE changes()=1`).bind(groupId, JSON.stringify(photos.slice(1))),
+      ]);
+      return repaired?.meta.changes === 1;
     },
 
     async upsertPendingGroup(input) {

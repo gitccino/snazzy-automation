@@ -258,12 +258,23 @@ export async function downloadAndGroupSnapshot(
     const groupHash = group.kind === "recapture_start"
       ? await computeRecaptureGroupHash(deps.sourceAlbumId, group.markerPhotoId)
       : await computeGroupHash(deps.sourceAlbumId, group.photos);
-    const photoIds = group.photos.map(photo => photo.applePhotoId);
+    const photos = group.photos.map(photo => ({ applePhotoId: photo.applePhotoId, r2Key: photo.r2Key }));
+    const photoIds = photos.map(photo => photo.applePhotoId);
     const confirmed = await deps.repo.findConfirmedGroup(deps.sourceAlbumId, photoIds, group.kind);
     if (!confirmed && group.kind === "recapture_start") {
       const previous = await deps.repo.findGroupByHash(groupHash);
       if (previous?.state === "succeeded") {
         heldGroups.push({ groupId: previous.id, productId: null, errorCode: "confirmed_group_membership_changed" });
+        continue;
+      }
+      if (photos.length === 1) {
+        heldGroups.push({ groupId: previous?.id ?? groupHash, productId: null, errorCode: "empty_recapture" });
+        continue;
+      }
+      if (previous && !await deps.repo.reconcileRecaptureMembers({
+        groupId: previous.id, importRunId, ordinal: group.ordinal, photos,
+      })) {
+        heldGroups.push({ groupId: previous.id, productId: null, errorCode: "recapture_membership_changed" });
         continue;
       }
     }
@@ -275,7 +286,7 @@ export async function downloadAndGroupSnapshot(
       groupHash,
       firstPhotoId: group.photos[0]!.applePhotoId,
       lastPhotoId: group.photos[group.photos.length - 1]!.applePhotoId,
-      photos: group.photos.map(photo => ({ applePhotoId: photo.applePhotoId, r2Key: photo.r2Key })),
+      photos,
     });
     if (row.state === "succeeded") {
       if (row.importRunId !== importRunId) continue;
@@ -305,7 +316,9 @@ export async function downloadAndGroupSnapshot(
     });
   }
 
-  heldGroups.push(...await deps.repo.listHistoricalHolds(importRunId));
+  const reportedGroupIds = new Set(heldGroups.map(group => group.groupId));
+  heldGroups.push(...(await deps.repo.listHistoricalHolds(importRunId))
+    .filter(group => !reportedGroupIds.has(group.groupId)));
 
   const orphanRange: OrphanRange | null =
     orphanPhotos.length === 0
