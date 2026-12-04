@@ -193,6 +193,9 @@
   flex-direction: column;
   gap: 10px;
 }
+.dispatch-sortable-card[data-disabled="true"][data-dragging="false"] {
+  opacity: 1;
+}
 .dispatch-drag-overlay {
   pointer-events: none;
 }
