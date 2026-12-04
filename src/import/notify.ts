@@ -24,14 +24,16 @@ export function buildImportSummaryMessage(input: ImportSummaryInput): string {
   const historicalHolds = result.failedGroups.length - newFailures;
   const lines = [
     `นำเข้ารูปภาพ — ${nowThaiText}`,
-    result.succeededProductIds.length === 0 && result.failedGroups.length === 0 && orphanRange === null
+    result.succeededProductIds.length + (result.succeededRecaptureCount ?? 0) === 0 && result.failedGroups.length === 0 && orphanRange === null
       ? "ไม่มีสินค้าใหม่ให้นำเข้า"
-      : `สำเร็จ ${result.succeededProductIds.length} รายการ`,
+      : `สำเร็จ ${result.succeededProductIds.length + (result.succeededRecaptureCount ?? 0)} รายการ`,
   ];
 
   if (result.succeededProductIds.length > 0) {
     lines.push(result.succeededProductIds.join(", "));
   }
+
+  if (result.succeededRecaptureCount) lines.push(`บันทึกรูปถ่ายใหม่เพื่อรอจับคู่ ${result.succeededRecaptureCount} รายการ`);
 
   if (result.failedGroups.length > 0) {
     if (newFailures) lines.push(`ล้มเหลว ${newFailures} รายการ`);
@@ -65,7 +67,7 @@ export function buildImportSummaryCard(input: ImportSummaryInput, publicBaseUrl:
   const title = needsAttention
     ? succeeded > 0 ? "นำเข้าสำเร็จบางรายการ" : failed > 0 ? "นำเข้าไม่สำเร็จ" : historicalHolds > 0 ? "มีรายการเดิมรอตรวจสอบ" : "ยังไม่มีสินค้าที่นำเข้าได้"
     : succeeded > 0 ? "นำเข้าสินค้าสำเร็จ"
-    : "ไม่มีสินค้าใหม่ให้นำเข้า";
+    : result.succeededRecaptureCount ? "บันทึกรูปถ่ายใหม่สำเร็จ" : "ไม่มีสินค้าใหม่ให้นำเข้า";
   const icon = needsAttention ? "alert-v1" : succeeded ? "check-green-v2" : "image-v1";
   const text = (value: string, color = "#2C2C2C", size = "sm") => ({
     type: "text", text: value, color, size, wrap: true,
@@ -90,6 +92,7 @@ export function buildImportSummaryCard(input: ImportSummaryInput, publicBaseUrl:
       ],
     },
   ];
+  if (result.succeededRecaptureCount) contents.push(text(`บันทึกรูปถ่ายใหม่เพื่อรอจับคู่ ${result.succeededRecaptureCount} รายการ`));
   if (result.ignoredGroupCount) {
     contents.push({ ...text(`ข้ามสินค้าซ้ำ ${result.ignoredGroupCount} รายการ`, "#949494"), margin: "lg" });
   }

@@ -17,7 +17,7 @@ import { createICloudClient } from "../icloud/client";
 import { isRetryable, OperationalError, workflowFailureCode, workflowFailureMessage } from "../shared/errors";
 import { newCorrelationId } from "../shared/ids";
 import { bangkokDateTimeThai, todayBangkokDate } from "../shared/time";
-import { createAirtableProductsClient } from "./airtable-products";
+import { createAirtableProductsClient, createAirtableRecapturesClient } from "./airtable-products";
 import { createAssetStore } from "./asset-store";
 import { createMarkerDetector } from "./marker";
 import { buildImportSummaryMessage, buildImportSummaryCard } from "./notify";
@@ -25,6 +25,7 @@ import {
   downloadAndGroupSnapshot,
   finalizeImportRun,
   processProductGroupAttempt,
+  processRecaptureGroupAttempt,
   recordExhaustedGroupFailure,
   type DownloadAndGroupOutcome,
   type PersistedGroup,
@@ -52,7 +53,7 @@ interface ImportWorkflowOperations {
     deps: ProcessGroupDeps,
     group: PersistedGroup,
     importRunId: string,
-  ): Promise<{ outcome: "succeeded"; productId: string }>;
+  ): Promise<{ outcome: "succeeded"; productId: string } | { outcome: "recaptured" }>;
   recordExhaustedFailure(
     deps: ProcessGroupDeps,
     group: PersistedGroup,
@@ -116,6 +117,7 @@ export async function runImportWorkflow(
   }
   const { pendingGroups, orphanRange, checkpointPosition } = downloadOutcome;
   const succeededProductIds: string[] = [];
+  let succeededRecaptureCount = 0;
   const failedGroups: ImportRunResult["failedGroups"] = [...(downloadOutcome.heldGroups ?? [])];
 
   let result: ImportRunResult;
@@ -140,7 +142,8 @@ export async function runImportWorkflow(
           }
         },
       );
-      succeededProductIds.push(outcome.productId);
+      if (outcome.outcome === "recaptured") succeededRecaptureCount++;
+      else succeededProductIds.push(outcome.productId);
     } catch (error) {
       const failure = await step.do(
         `record-failed-group-${group.groupRowId}`,
@@ -164,6 +167,7 @@ export async function runImportWorkflow(
   result = {
     importRunId: payload.importRunId,
     succeededProductIds,
+    ...(succeededRecaptureCount > 0 ? { succeededRecaptureCount } : {}),
     failedGroups,
     ...(downloadOutcome.ignoredGroupCount ? { ignoredGroupCount: downloadOutcome.ignoredGroupCount } : {}),
   };
@@ -301,6 +305,9 @@ export class ImportWorkflow extends WorkflowEntrypoint<
         token: this.env.AIRTABLE_TOKEN,
         fetch: fetcher,
       }),
+      recaptures: this.env.AIRTABLE_RECAPTURES_TABLE_ID ? createAirtableRecapturesClient({
+        baseId: config.airtableBaseId, tableId: this.env.AIRTABLE_RECAPTURES_TABLE_ID, token: this.env.AIRTABLE_TOKEN, fetch: fetcher,
+      }) : undefined,
       productIdPrefix: config.productIdPrefix,
       airtableBaseId: config.airtableBaseId,
       airtableTableId: config.airtableProductsTableId,
@@ -349,7 +356,9 @@ export class ImportWorkflow extends WorkflowEntrypoint<
               messages: [{ type: 'text', text: `⚠️ ยังยืนยันผลการนำเข้าสินค้าไม่ได้ กรุณาตรวจสอบก่อนส่ง /upload ซ้ำ\n${payload.importRunId}` }],
             } } } : {}),
           }),
-        processGroupAttempt: processProductGroupAttempt,
+        processGroupAttempt: (deps, group, runId) => group.kind === "recapture_start"
+          ? processRecaptureGroupAttempt(deps, group)
+          : processProductGroupAttempt(deps, group, runId),
         recordExhaustedFailure: recordExhaustedGroupFailure,
         finalize: (hadFailures, orphanPhotoCount, checkpointPosition, result, orphanRange) =>
           finalizeImportRun(

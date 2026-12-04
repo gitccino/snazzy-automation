@@ -3,15 +3,22 @@ import jsQR from "jsqr";
 
 export const MARKER_PAYLOAD = "SNAZZY_PRODUCT_START_V1";
 
-export type MarkerKind = "product_start" | "ignore_start" | "none";
 export const IGNORE_MARKER_PAYLOAD = "SNAZZY_IGNORE_START_V1";
+export const RECAPTURE_MARKER_PAYLOAD = "SNAZZY_RECAPTURE_START_V1";
+export const markerPayloads = {
+  product_start: MARKER_PAYLOAD,
+  ignore_start: IGNORE_MARKER_PAYLOAD,
+  recapture_start: RECAPTURE_MARKER_PAYLOAD,
+};
+export type MarkerKind = keyof typeof markerPayloads | "none";
 
 export function detectMarkerImage(jpegBytes: Uint8Array): MarkerKind {
   const decoded = jpeg.decode(jpegBytes, { useTArray: true });
 
   const code = jsQR(new Uint8ClampedArray(decoded.data), decoded.width, decoded.height);
   return code?.data === MARKER_PAYLOAD ? "product_start"
-    : code?.data === IGNORE_MARKER_PAYLOAD ? "ignore_start" : "none";
+    : code?.data === IGNORE_MARKER_PAYLOAD ? "ignore_start"
+    : code?.data === RECAPTURE_MARKER_PAYLOAD ? "recapture_start" : "none";
 }
 
 export function isMarkerImage(jpegBytes: Uint8Array): boolean {

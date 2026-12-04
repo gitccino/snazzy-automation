@@ -49,6 +49,7 @@
       "vars": {
         "CONFIGURATION_MODE": "d1",
         "ENVIRONMENT": "staging",
+        "AIRTABLE_RECAPTURES_TABLE_ID": "tblXQn4E1cfDiVb1y",
         "PUBLIC_BASE_URL": "https://snazzy-automation-staging.clicky-worker.workers.dev",
         "GOOGLE_OAUTH_CLIENT_ID": "891460059017-fg9acj1nhbtjb133d6vgoj7ljh8ng5n4.apps.googleusercontent.com"
       },
