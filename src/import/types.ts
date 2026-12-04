@@ -35,6 +35,7 @@ export interface ImportRunResult {
   ignoredGroupCount?: number;
   importRunId: string;
   succeededProductIds: string[];
+  succeededRecaptureCount?: number;
   failedGroups: Array<{
     groupId: string;
     productId: string | null;

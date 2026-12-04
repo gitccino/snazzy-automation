@@ -11,6 +11,7 @@ import {
   markerCleanJpegBytes,
   ignoreMarkerJpegBytes,
   nonMarkerJpegBytes,
+  recaptureMarkerJpegBytes,
   wrongPayloadJpegBytes,
 } from "../helpers/marker-fixtures";
 
@@ -82,9 +83,10 @@ describe("createMarkerDetector", () => {
   });
 });
 
- it("classifies both control payloads and leaves successfully decoded non-marker photos ordinary", () => {
+ it("classifies all control payloads and leaves successfully decoded non-marker photos ordinary", () => {
   expect(detectMarkerImage(markerCleanJpegBytes())).toBe("product_start");
   expect(detectMarkerImage(ignoreMarkerJpegBytes())).toBe("ignore_start");
+  expect(detectMarkerImage(recaptureMarkerJpegBytes())).toBe("recapture_start");
   expect(detectMarkerImage(wrongPayloadJpegBytes())).toBe("none");
   expect(detectMarkerImage(nonMarkerJpegBytes())).toBe("none");
  });

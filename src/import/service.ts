@@ -9,9 +9,11 @@ import { workflowFailureCode, OperationalError } from "../shared/errors";
 import { sha256Hex } from "../shared/ids";
 import { todayBangkokDate } from "../shared/time";
 import { AIRTABLE_PREVIEW_VARIANT, type AssetStore } from "./asset-store";
-import type { AirtableProductsClient } from "./airtable-products";
+import type { AirtableProductsClient, AirtableRecapturesClient } from "./airtable-products";
 import {
   computeGroupHash,
+  computeRecaptureGroupHash,
+  type GroupMarkerKind,
   groupByMarkers,
   type GroupingPhoto,
 } from "./grouping";
@@ -31,6 +33,7 @@ export interface ImportServiceDeps {
 }
 
 export interface PersistedGroup {
+  kind?: GroupMarkerKind;
   groupId: string;
   groupRowId: string;
   ordinal: number;
@@ -51,6 +54,7 @@ export interface ProcessGroupDeps extends ImportServiceDeps {
   sequences: SequenceRepository;
   audit: AuditLog;
   airtable: AirtableProductsClient;
+  recaptures?: AirtableRecapturesClient;
   productIdPrefix: string;
   airtableBaseId: string;
   airtableTableId: string;
@@ -205,7 +209,7 @@ export async function downloadAndGroupSnapshot(
       return bytes = await downloading;
     };
     const markerKind = asset?.markerKind ?? await deps.marker.detect(await loadBytes());
-    if (markerKind === "product_start") {
+    if (markerKind === "product_start" || markerKind === "recapture_start") {
       ignoring = false;
       uncountedNewIgnoreGroup = false;
     }
@@ -251,8 +255,29 @@ export async function downloadAndGroupSnapshot(
   const pendingGroups: PersistedGroup[] = [];
   const heldGroups: NonNullable<DownloadAndGroupOutcome["heldGroups"]> = [];
   for (const group of groups) {
-    const groupHash = await computeGroupHash(deps.sourceAlbumId, group.photos);
-    const confirmed = await deps.repo.findConfirmedGroup(deps.sourceAlbumId, group.photos.map(photo => photo.applePhotoId));
+    const groupHash = group.kind === "recapture_start"
+      ? await computeRecaptureGroupHash(deps.sourceAlbumId, group.markerPhotoId)
+      : await computeGroupHash(deps.sourceAlbumId, group.photos);
+    const photos = group.photos.map(photo => ({ applePhotoId: photo.applePhotoId, r2Key: photo.r2Key }));
+    const photoIds = photos.map(photo => photo.applePhotoId);
+    const confirmed = await deps.repo.findConfirmedGroup(deps.sourceAlbumId, photoIds, group.kind);
+    if (!confirmed && group.kind === "recapture_start") {
+      const previous = await deps.repo.findGroupByHash(groupHash);
+      if (previous?.state === "succeeded") {
+        heldGroups.push({ groupId: previous.id, productId: null, errorCode: "confirmed_group_membership_changed" });
+        continue;
+      }
+      if (photos.length === 1) {
+        heldGroups.push({ groupId: previous?.id ?? groupHash, productId: null, errorCode: "empty_recapture" });
+        continue;
+      }
+      if (previous && !await deps.repo.reconcileRecaptureMembers({
+        groupId: previous.id, importRunId, ordinal: group.ordinal, photos,
+      })) {
+        heldGroups.push({ groupId: previous.id, productId: null, errorCode: "recapture_membership_changed" });
+        continue;
+      }
+    }
     if (confirmed && confirmed.importRunId !== importRunId) continue;
     const row = await deps.repo.upsertPendingGroup({
       id: deps.ids.next(),
@@ -261,7 +286,7 @@ export async function downloadAndGroupSnapshot(
       groupHash,
       firstPhotoId: group.photos[0]!.applePhotoId,
       lastPhotoId: group.photos[group.photos.length - 1]!.applePhotoId,
-      photos: group.photos.map(photo => ({ applePhotoId: photo.applePhotoId, r2Key: photo.r2Key })),
+      photos,
     });
     if (row.state === "succeeded") {
       if (row.importRunId !== importRunId) continue;
@@ -269,12 +294,13 @@ export async function downloadAndGroupSnapshot(
       heldGroups.push({ groupId: row.id, productId: row.productId, errorCode: row.failureReason });
       continue;
     }
-    if (row.state !== "succeeded" && await deps.repo.findConfirmedOverlap(deps.sourceAlbumId, groupHash, group.photos.map(photo => photo.applePhotoId))) {
+    if (row.state !== "succeeded" && await deps.repo.findConfirmedOverlap(deps.sourceAlbumId, groupHash, photoIds)) {
       await deps.repo.setGroupState(row.id, "failed", { failureReason: "confirmed_group_membership_changed" });
       heldGroups.push({ groupId: row.id, productId: null, errorCode: "confirmed_group_membership_changed" });
       continue;
     }
     pendingGroups.push({
+      kind: group.kind,
       groupId: groupHash,
       groupRowId: row.id,
       ordinal: group.ordinal,
@@ -290,7 +316,9 @@ export async function downloadAndGroupSnapshot(
     });
   }
 
-  heldGroups.push(...await deps.repo.listHistoricalHolds(importRunId));
+  const reportedGroupIds = new Set(heldGroups.map(group => group.groupId));
+  heldGroups.push(...(await deps.repo.listHistoricalHolds(importRunId))
+    .filter(group => !reportedGroupIds.has(group.groupId)));
 
   const orphanRange: OrphanRange | null =
     orphanPhotos.length === 0
@@ -310,6 +338,44 @@ export async function downloadAndGroupSnapshot(
     return { pendingGroups, orphanRange: saved.orphanRange, checkpointPosition: saved.checkpointPosition, ignoredGroupCount: saved.ignoredGroupCount, heldGroups };
   }
   return { pendingGroups, orphanRange, checkpointPosition, ignoredGroupCount, heldGroups };
+}
+
+function signGroupPhotos(deps: ProcessGroupDeps, group: PersistedGroup) {
+  return Promise.all(group.attachablePhotos.map(async ({ applePhotoId, r2Key }) => {
+    if (!/^assets\/[A-Za-z0-9._-]+$/.test(r2Key)) {
+      throw new OperationalError("invalid_asset_key", `Cannot expose malformed asset key for ${applePhotoId}`, false);
+    }
+    return {
+      url: await deps.assets.signUrl(r2Key, deps.assetUrlTtlSeconds, AIRTABLE_PREVIEW_VARIANT),
+      filename: r2Key.slice("assets/".length),
+    };
+  }));
+}
+
+export async function processRecaptureGroupAttempt(
+  deps: ProcessGroupDeps,
+  group: PersistedGroup,
+): Promise<{ outcome: "recaptured" }> {
+  const current = await deps.repo.findGroupByHash(group.groupId);
+  if (!current) throw new OperationalError("recapture_group_missing", "Recapture group row is missing", false);
+  if (current.state === "succeeded") return { outcome: "recaptured" };
+  if (!deps.recaptures) {
+    throw new OperationalError("airtable_recaptures_not_configured", "Configure AIRTABLE_RECAPTURES_TABLE_ID", false);
+  }
+  if (group.attachablePhotos.length === 0) {
+    throw new OperationalError("empty_recapture", "A recapture requires at least one photo", false);
+  }
+  await deps.repo.setGroupState(group.groupRowId, "importing", {
+    attemptCount: current.attemptCount + 1,
+    failureReason: null,
+  });
+  const airtableRecordId = await deps.recaptures.saveRecapture({
+    systemGroupId: group.groupId,
+    uploadDate: todayBangkokDate({ now: () => new Date(current.createdAt) }),
+    productImages: await signGroupPhotos(deps, group),
+  });
+  await deps.repo.setGroupState(group.groupRowId, "succeeded", { airtableRecordId, failureReason: null });
+  return { outcome: "recaptured" };
 }
 
 export async function processProductGroupAttempt(
@@ -393,25 +459,7 @@ export async function processProductGroupAttempt(
       });
       return { outcome: "succeeded", productId };
     }
-    const productImages = await Promise.all(
-      group.attachablePhotos.map(async (photo) => {
-        if (!/^assets\/[A-Za-z0-9._-]+$/.test(photo.r2Key)) {
-          throw new OperationalError(
-            "invalid_asset_key",
-            `Cannot expose malformed asset key for ${photo.applePhotoId}`,
-            false,
-          );
-        }
-        return {
-          url: await deps.assets.signUrl(
-            photo.r2Key,
-            deps.assetUrlTtlSeconds,
-            AIRTABLE_PREVIEW_VARIANT,
-          ),
-          filename: photo.r2Key.slice("assets/".length),
-        };
-      }),
-    );
+    const productImages = await signGroupPhotos(deps, group);
     const claim = await deps.repo.claimAirtableCreate({ groupId: group.groupRowId, productId, baseId: deps.airtableBaseId, tableId: deps.airtableTableId });
     if (claim !== "acquired") {
       throw new OperationalError("airtable_create_unconfirmed", "Airtable creation requires owner review", false);

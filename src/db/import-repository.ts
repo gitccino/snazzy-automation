@@ -1,5 +1,5 @@
 import { isCaptureEligible } from "../import/capture-cutoff";
-import { computeGroupHash, groupByMarkers } from "../import/grouping";
+import { computeGroupHash, computeRecaptureGroupHash, groupByMarkers, type GroupMarkerKind } from "../import/grouping";
 import { importWorkflowId } from "../shared/ids";
 import { validateReplyMessages } from "../line/client";
 import type { TerminalResultV1 } from "../line/reply-types";
@@ -30,6 +30,11 @@ type GroupingInputs = {
   firstImportCutoffDate: string | null;
   captureCutoffMode?: "exclusive";
 };
+interface GroupPhoto {
+  applePhotoId: string;
+  r2Key: string | null;
+}
+
 export type GroupingEvidence = GroupingOutcome & (GroupingInputs | { version?: never });
 
 export interface ImportRepository {
@@ -63,10 +68,16 @@ export interface ImportRepository {
   setAssetR2Key(sourceAlbumId: string, applePhotoId: string, r2Key: string): Promise<void>;
   recordPhotoAsset(input: Omit<PhotoAssetRow, "createdAt">): Promise<void>;
   findGroupByHash(groupHash: string): Promise<ProductGroupRow | null>;
-  findConfirmedGroup(sourceAlbumId: string, photoIds: string[]): Promise<ProductGroupRow | null>;
+  findConfirmedGroup(sourceAlbumId: string, photoIds: string[], kind?: GroupMarkerKind): Promise<ProductGroupRow | null>;
   findConfirmedOverlap(sourceAlbumId: string, groupHash: string, photoIds: string[]): Promise<boolean>;
   listHistoricalHolds(runId: string): Promise<Array<{ groupId: string; productId: string | null; errorCode: string }>>;
-  upsertPendingGroup(input: { id: string; importRunId: string; ordinal: number; groupHash: string; firstPhotoId: string; lastPhotoId: string; photos?: Array<{ applePhotoId: string; r2Key: string | null }> }): Promise<ProductGroupRow>;
+  reconcileRecaptureMembers(input: {
+    groupId: string;
+    importRunId: string;
+    ordinal: number;
+    photos: GroupPhoto[];
+  }): Promise<boolean>;
+  upsertPendingGroup(input: { id: string; importRunId: string; ordinal: number; groupHash: string; firstPhotoId: string; lastPhotoId: string; photos?: GroupPhoto[] }): Promise<ProductGroupRow>;
   claimAirtableCreate(input: { groupId: string; productId: string; baseId: string; tableId: string }): Promise<"acquired" | "existing" | "conflict">;
   setGroupState(id: string, state: ProductGroupState, patch?: Partial<{ productId: string | null; airtableRecordId: string; failureReason: string | null; attemptCount: number }>): Promise<void>;
 }
@@ -77,7 +88,7 @@ const PhotoAssetDbRowSchema = z.object({
   apple_photo_id: z.string().min(1),
   content_hash: z.string().min(1),
   r2_key: z.string().min(1).nullable(),
-  marker_kind: z.enum(["product_start", "ignore_start", "none"]).nullable(),
+  marker_kind: z.enum(["product_start", "ignore_start", "recapture_start", "none"]).nullable(),
   position: z.number().int().nonnegative(),
   is_marker: z.union([z.literal(0), z.literal(1)]),
   import_run_id: z.string().min(1),
@@ -371,8 +382,8 @@ export function createImportRepository(db: D1Database, _ids: IdGenerator, clock:
       return row === null ? null : toGroupRow(row as Record<string, unknown>);
     },
 
-    async findConfirmedGroup(sourceAlbumId, photoIds) {
-      return (await readConfirmedGroup(db, sourceAlbumId, photoIds))?.group ?? null;
+    async findConfirmedGroup(sourceAlbumId, photoIds, kind) {
+      return (await readConfirmedGroup(db, sourceAlbumId, photoIds, kind))?.group ?? null;
     },
 
     async findConfirmedOverlap(sourceAlbumId, groupHash, photoIds) {
@@ -401,6 +412,38 @@ export function createImportRepository(db: D1Database, _ids: IdGenerator, clock:
               AND json_extract(origin.settings_context_json,'$.settings.config.airtableProductsTableId')=json_extract(current.settings_context_json,'$.settings.config.airtableProductsTableId'))
         ORDER BY g.created_at, g.id`).bind(runId).all<{groupId: string; productId: string | null; errorCode: string}>();
       return rows.results;
+    },
+
+    async reconcileRecaptureMembers({ groupId, importRunId, ordinal, photos }) {
+      const members = await db.prepare(`SELECT apple_photo_id AS applePhotoId, r2_key AS r2Key
+        FROM product_group_image_members WHERE group_id=? ORDER BY ordinal`)
+        .bind(groupId).all<GroupPhoto>();
+      if (members.results.length === photos.length && members.results.every((member, index) =>
+        member.applePhotoId === photos[index]?.applePhotoId && member.r2Key === photos[index]?.r2Key)) return true;
+
+      const marker = photos[0];
+      const lastPhoto = photos.at(-1);
+      if (!marker || !lastPhoto || photos.length < 2 || members.results.length !== 1) return false;
+
+      const [repaired] = await db.batch([
+        db.prepare(`UPDATE product_groups
+          SET import_run_id=?, ordinal=?, last_photo_id=?, state='pending', failure_reason=NULL, updated_at=?
+          WHERE id=? AND state='failed' AND failure_reason='empty_recapture' AND attempt_count=0
+            AND product_id IS NULL AND airtable_record_id IS NULL AND first_photo_id=? AND last_photo_id=?
+            AND import_run_id<>?
+            AND EXISTS (SELECT 1 FROM import_runs current JOIN import_runs origin
+              ON origin.source_album_id=current.source_album_id
+              WHERE current.id=? AND current.status='running' AND origin.id=product_groups.import_run_id)
+            AND (SELECT count(*) FROM product_group_image_members WHERE group_id=product_groups.id)=1
+            AND EXISTS (SELECT 1 FROM product_group_image_members WHERE group_id=product_groups.id
+              AND ordinal=0 AND apple_photo_id=? AND r2_key IS ?)`)
+          .bind(importRunId, ordinal, lastPhoto.applePhotoId, clock.now().toISOString(), groupId,
+            marker.applePhotoId, marker.applePhotoId, importRunId, importRunId, marker.applePhotoId, marker.r2Key),
+        db.prepare(`INSERT INTO product_group_image_members (group_id, ordinal, apple_photo_id, r2_key)
+          SELECT ?, CAST(key AS INTEGER)+1, json_extract(value,'$.applePhotoId'), json_extract(value,'$.r2Key')
+          FROM json_each(?) WHERE changes()=1`).bind(groupId, JSON.stringify(photos.slice(1))),
+      ]);
+      return repaired?.meta.changes === 1;
     },
 
     async upsertPendingGroup(input) {
@@ -554,7 +597,7 @@ export async function readImportVerificationGroupingCandidate(db: D1Database, ru
     if (!parsed.success) return null;
     const asset = toAssetRow(parsed.data);
     if (parsed.data.marker_kind === null || parsed.data.is_marker !== (parsed.data.marker_kind === 'product_start' ? 1 : 0)) return null;
-    if (asset.markerKind === 'product_start') uncounted = false;
+    if (asset.markerKind === 'product_start' || asset.markerKind === 'recapture_start') uncounted = false;
     if (asset.markerKind === 'ignore_start') { markerId = photo.applePhotoId; uncounted = photo.position > (facts.savedCheckpoint ?? -1) && (!facts.countedIgnoreMarkerIds || !countedBefore.has(markerId)); }
     if (asset.markerKind === 'none' && uncounted) { ignoredGroupCount++; countedIds.push(markerId); uncounted = false; }
     photos.push({applePhotoId:photo.applePhotoId, position:photo.position, markerKind:asset.markerKind, isMarker:asset.isMarker, r2Key:asset.r2Key});
@@ -564,7 +607,7 @@ export async function readImportVerificationGroupingCandidate(db: D1Database, ru
   const checkpointPosition = scan.reduce((max,p) => Math.max(max,p.position), facts.savedCheckpoint ?? -1);
   const confirmedGroups = [];
   for (const group of groups) {
-    const confirmed = await readConfirmedGroup(db, row.source_album_id, group.photos.map(p => p.applePhotoId));
+    const confirmed = await readConfirmedGroup(db, row.source_album_id, group.photos.map(p => p.applePhotoId), group.kind);
     if (!confirmed) return null;
     confirmedGroups.push(confirmed);
   }
@@ -573,7 +616,12 @@ export async function readImportVerificationGroupingCandidate(db: D1Database, ru
 }
 
 /** Accept reordered history only when one confirmed overlap proves the entire original identity. */
-async function readConfirmedGroup(db: D1Database, sourceAlbumId: string, photoIds: string[]) {
+async function readConfirmedGroup(
+  db: D1Database,
+  sourceAlbumId: string,
+  photoIds: string[],
+  kind: GroupMarkerKind = "product_start",
+) {
   if (!photoIds.length || new Set(photoIds).size !== photoIds.length) return null;
   const overlaps = (await db.prepare(`SELECT g.* FROM product_groups g JOIN import_runs r ON r.id=g.import_run_id
     WHERE r.source_album_id=? AND g.state='succeeded'
@@ -582,14 +630,19 @@ async function readConfirmedGroup(db: D1Database, sourceAlbumId: string, photoId
     .bind(sourceAlbumId, JSON.stringify(photoIds), JSON.stringify(photoIds), JSON.stringify(photoIds)).all()).results;
   if (overlaps.length !== 1) return null;
   const row = toGroupRow(overlaps[0]!);
-  if (row.firstPhotoId !== photoIds[0] || !row.productId || !row.airtableRecordId) return null;
+  const isRecapture = kind === "recapture_start";
+  if (row.firstPhotoId !== photoIds[0] || !row.airtableRecordId ||
+    (isRecapture ? row.productId !== null : !row.productId)) return null;
   const members = (await db.prepare("SELECT ordinal, apple_photo_id, r2_key FROM product_group_image_members WHERE group_id=? ORDER BY ordinal")
     .bind(row.id).all<{ordinal:number; apple_photo_id:string; r2_key:string | null}>()).results;
   const wanted = new Set(photoIds);
   if (members.length !== wanted.size || members.some((m,i) => m.ordinal !== i || !m.r2_key || !wanted.has(m.apple_photo_id)) ||
     new Set(members.map(m => m.apple_photo_id)).size !== wanted.size ||
-    members[0]?.apple_photo_id !== row.firstPhotoId || members.at(-1)?.apple_photo_id !== row.lastPhotoId ||
-    await computeGroupHash(sourceAlbumId, members.map(m => ({applePhotoId:m.apple_photo_id}))) !== row.groupHash) return null;
+    members[0]?.apple_photo_id !== row.firstPhotoId || members.at(-1)?.apple_photo_id !== row.lastPhotoId) return null;
+  const expectedHash = isRecapture
+    ? await computeRecaptureGroupHash(sourceAlbumId, row.firstPhotoId)
+    : await computeGroupHash(sourceAlbumId, members.map(m => ({applePhotoId:m.apple_photo_id})));
+  if (expectedHash !== row.groupHash) return null;
   return {group: row, members};
 }
 
@@ -673,7 +726,7 @@ export async function completeImportVerification(
           WHERE g.id=json_extract(h.value,'$.group.id') AND gr.source_album_id=r.source_album_id
             AND g.import_run_id=json_extract(h.value,'$.group.importRunId') AND g.state='succeeded'
             AND g.group_hash=json_extract(h.value,'$.group.groupHash')
-            AND g.product_id=json_extract(h.value,'$.group.productId') AND g.airtable_record_id=json_extract(h.value,'$.group.airtableRecordId')
+            AND g.product_id IS json_extract(h.value,'$.group.productId') AND g.airtable_record_id=json_extract(h.value,'$.group.airtableRecordId')
             AND g.first_photo_id=json_extract(h.value,'$.group.firstPhotoId') AND g.last_photo_id=json_extract(h.value,'$.group.lastPhotoId')
             AND (SELECT count(*) FROM product_group_image_members m WHERE m.group_id=g.id)=json_array_length(h.value,'$.members')
             AND NOT EXISTS (SELECT 1 FROM json_each(h.value,'$.members') expected WHERE NOT EXISTS (

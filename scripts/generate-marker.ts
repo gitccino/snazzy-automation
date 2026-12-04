@@ -1,15 +1,15 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import QRCode from "qrcode";
-import { MARKER_PAYLOAD, IGNORE_MARKER_PAYLOAD } from "../src/import/marker";
+import { markerPayloads } from "../src/import/marker";
 
 export interface GenerateMarkerOptions {
   outPath: string;
-  kind?: "product_start" | "ignore_start";
+  kind?: keyof typeof markerPayloads;
 }
 
 export async function generateMarkerSvg({ outPath, kind = "product_start" }: GenerateMarkerOptions): Promise<void> {
-  const payload = kind === "ignore_start" ? IGNORE_MARKER_PAYLOAD : MARKER_PAYLOAD;
+  const payload = markerPayloads[kind];
   const qrSvg = await QRCode.toString(payload, {
     type: "svg",
     margin: 2,
@@ -30,11 +30,11 @@ async function main() {
   const args = process.argv.slice(2);
   const kindIndex = args.indexOf("--kind");
   const selected = kindIndex < 0 ? "product" : args[kindIndex + 1];
-  if (selected !== "product" && selected !== "ignore") {
-    throw new Error("Use --kind product or --kind ignore");
+  if (selected !== "product" && selected !== "ignore" && selected !== "recapture") {
+    throw new Error("Use --kind product, --kind ignore, or --kind recapture");
   }
-  const kind = selected === "ignore" ? "ignore_start" : "product_start";
-  const defaultOut = selected === "ignore" ? "docs/runbooks/ignore-marker-card.svg" : "docs/runbooks/marker-card.svg";
+  const kind = `${selected}_start` as const;
+  const defaultOut = selected === "product" ? "docs/runbooks/marker-card.svg" : `docs/runbooks/${selected}-marker-card.svg`;
   const outIndex = args.indexOf("--out");
   const outPath = outIndex >= 0 ? args[outIndex + 1] : defaultOut;
   if (!outPath || outPath.startsWith("--")) throw new Error("Use --out followed by an output path");

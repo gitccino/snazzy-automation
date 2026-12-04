@@ -36,7 +36,7 @@ import * as marker from "../../src/import/marker";
 import * as products from "../../src/import/airtable-products";
 import { deriveSourceAlbumId } from "../../src/icloud/client";
 import { importWorkflowId, sha256Hex } from "../../src/shared/ids";
-import { computeGroupHash } from "../../src/import/grouping";
+import { computeGroupHash, computeRecaptureGroupHash } from "../../src/import/grouping";
 import { inspectImportGroup } from "../../src/db/import-owner-inspection";
 import { routeRequest } from "../../src/router";
 import { captureOperationContext } from "../../src/settings/runtime";
@@ -423,15 +423,25 @@ describe("import acceptance", () => {
     } finally { vi.restoreAllMocks(); }
   });
 
-  it("delivers the generated import once after lost creation and start responses", async () => {
+  it("imports a product and recapture once after lost creation and start responses", async () => {
     const id = crypto.randomUUID(), group = `Cimport-${id}`, other = `Cother-${id}`, token = `token-${id}`;
     const album = await deriveSourceAlbumId(token);
-    const harness = await buildHarness(album, productGroupOf(9, 1), { idPrefix: id });
+    const specs: BatchPhotoSpec[] = [
+      ...productGroupOf(9, 1),
+      { id: "recapture-marker", markerKind: "recapture_start" },
+      { id: "recapture-front" },
+      { id: "recapture-back" },
+    ];
+    const harness = await buildHarness(album, specs, { idPrefix: id });
+    const recaptures: Array<{ id: string; fields: Record<string, unknown> }> = [];
+    const recaptureUrl = "https://api.airtable.com/v0/appTest/tblRecaptures";
+    const groupHash = await computeRecaptureGroupHash(album, "recapture-marker");
     const commands: any[] = [], business: any[] = [], replies: any[] = [];
     let created = false;
     const config = JSON.parse(createTestEnv().APP_CONFIG_JSON);
     config.LINE_ALLOWED_GROUP_ID = group;
     const local = { ...testEnv(), ...createTestEnv(), ICLOUD_SHARED_ALBUM_TOKEN: token, LINE_CHANNEL_SECRET: "secret", APP_CONFIG_JSON: JSON.stringify(config),
+      AIRTABLE_RECAPTURES_TABLE_ID: "tblRecaptures",
       LINE_COMMAND_WORKFLOW: { createBatch: async (items: any[]) => { commands.push(...items); return []; }, get: async () => ({ status: async () => ({ status: "running" }) }) },
       IMPORT_WORKFLOW: { createBatch: async (items: any[]) => { business.push(...items); created = true; throw new Error("creation response lost"); }, get: async () => { if (!created) throw new Error("instance.not_found"); return { status: async () => ({ status: "running" }) }; } },
     } as unknown as Env;
@@ -440,6 +450,22 @@ describe("import acceptance", () => {
     vi.spyOn(marker, "createMarkerDetector").mockReturnValue(fakeMarkerDetector);
     vi.spyOn(products, "createAirtableProductsClient").mockReturnValue(harness.deps.airtable);
     vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (String(url).startsWith(recaptureUrl)) {
+        const request = new URL(String(url));
+        if (init?.method === "PATCH") {
+          expect(String(url)).toBe(recaptureUrl);
+          const { records, performUpsert } = JSON.parse(String(init.body));
+          expect(performUpsert).toEqual({ fieldsToMergeOn: ["System Group ID"] });
+          expect(records).toHaveLength(1);
+          const row = { id: "rec-fixture", fields: records[0].fields };
+          expect(recaptures).toHaveLength(0);
+          recaptures.push(row);
+          return Response.json({ records: [row] });
+        }
+        if (String(url) === `${recaptureUrl}/rec-fixture`) return Response.json(recaptures[0]);
+        expect(request.searchParams.get("filterByFormula")).toBe(`{System Group ID} = "${groupHash}"`);
+        return Response.json({ records: recaptures });
+      }
       if (String(url).includes("/member/")) return Response.json({ userId: "U1", displayName: "Tester" });
       if (!String(url).endsWith("/message/reply")) throw new Error(`unexpected fetch ${url}`);
       replies.push(JSON.parse(String(init?.body)));
@@ -461,7 +487,22 @@ describe("import acceptance", () => {
       expect(business).toHaveLength(1);
       expect(business[0].params).toMatchObject({ sourceAlbumId: album, trigger: "line", trustedEventId: id, replyGroupId: group });
       const result = await ImportWorkflow.prototype.run.call({ env: local } as unknown as ImportWorkflow, { payload: business[0].params, instanceId: business[0].id } as any, step);
-      expect(result).toMatchObject({ succeededProductIds: ["A-501"], failedGroups: [] });
+      expect(result).toMatchObject({ succeededProductIds: ["A-501"], succeededRecaptureCount: 1, failedGroups: [] });
+      const filenames = await Promise.all(["front", "back"].map(async (view) =>
+        `${await sha256Hex(new TextEncoder().encode(`product-recapture-${view}`))}.jpg`));
+      expect(recaptures).toMatchObject([{
+        id: "rec-fixture",
+        fields: {
+          "System Group ID": groupHash,
+          "Expected Photo Count": 2,
+          "Recapture Images": filenames.map(filename => ({ filename })),
+        },
+      }]);
+      expect(await local.DB.prepare("SELECT marker_kind FROM photo_assets WHERE source_album_id=? AND apple_photo_id=?")
+        .bind(album, "recapture-marker").first()).toEqual({ marker_kind: "recapture_start" });
+      expect(await local.DB.prepare("SELECT state, product_id, airtable_record_id FROM product_groups WHERE group_hash=?")
+        .bind(groupHash).first()).toEqual({ state: "succeeded", product_id: null, airtable_record_id: "rec-fixture" });
+      expect(await local.DB.prepare("SELECT next_value FROM sequences WHERE name='product_id'").first()).toEqual({ next_value: 502 });
       expect(harness.created.size).toBe(1);
       expect(await local.DB.prepare("SELECT status FROM import_runs WHERE id=?").bind(business[0].params.importRunId).first()).toEqual({ status: "completed" });
       expect(await local.DB.prepare("SELECT COUNT(*) AS count FROM line_result_outbox WHERE group_id=?").bind(group).first()).toEqual({ count: 1 });
@@ -476,11 +517,165 @@ describe("import acceptance", () => {
       expect(replies).toHaveLength(2);
       expect(replies[1].replyToken).toBe(`reply-${fresh}`);
       expect(JSON.stringify(replies[1].messages)).toContain("A-501");
+      expect(JSON.stringify(replies[1].messages)).toContain("บันทึกรูปถ่ายใหม่เพื่อรอจับคู่ 1 รายการ");
       await admit(fresh, "hello"); await runCommand(commands[5]);
       expect(replies).toHaveLength(2); expect(business).toHaveLength(1); expect(harness.created.size).toBe(1);
+      expect(recaptures).toHaveLength(1);
+
+      harness.source.setSpecs([...specs, { id: "photo-appended-after-save" }]);
+      await admit(crypto.randomUUID(), "/upload");
+      expect(await runCommand(commands[6])).toEqual({ status: "accepted" });
+      expect(business).toHaveLength(2);
+      const editedAlbum = await ImportWorkflow.prototype.run.call(
+        { env: local } as unknown as ImportWorkflow,
+        { payload: business[1].params, instanceId: business[1].id } as any,
+        step,
+      );
+      expect(editedAlbum).toMatchObject({
+        succeededProductIds: [],
+        failedGroups: [{ productId: null, errorCode: "confirmed_group_membership_changed" }],
+      });
+      expect(await local.DB.prepare("SELECT last_photo_id FROM product_groups WHERE group_hash=?")
+        .bind(groupHash).first()).toEqual({ last_photo_id: "recapture-back" });
+      expect(recaptures).toHaveLength(1);
     } finally { vi.restoreAllMocks(); }
   });
 
+
+  it.each(["fresh", "legacy empty", "ambiguous"] as const)(
+    "allows subsequent signed uploads after a %s recapture",
+    async (previousState) => {
+    const id = crypto.randomUUID(), group = `Cimport-${id}`, token = `token-${id}`;
+    const album = await deriveSourceAlbumId(token);
+    const specs: BatchPhotoSpec[] = [
+      ...productGroupOf(9, 1),
+      { id: "recapture-marker", markerKind: "recapture_start" },
+    ];
+    const harness = await buildHarness(album, specs, { idPrefix: id });
+    const recaptures: Array<{ id: string; fields: Record<string, unknown> }> = [];
+    const recaptureUrl = "https://api.airtable.com/v0/appTest/tblRecaptures";
+    const groupHash = await computeRecaptureGroupHash(album, "recapture-marker");
+    const commands: any[] = [], business: any[] = [], replies: any[] = [];
+    let created = false;
+    const config = JSON.parse(createTestEnv().APP_CONFIG_JSON);
+    config.LINE_ALLOWED_GROUP_ID = group;
+    const local = { ...testEnv(), ...createTestEnv(), ICLOUD_SHARED_ALBUM_TOKEN: token, LINE_CHANNEL_SECRET: "secret", APP_CONFIG_JSON: JSON.stringify(config),
+      AIRTABLE_RECAPTURES_TABLE_ID: "tblRecaptures",
+      LINE_COMMAND_WORKFLOW: { createBatch: async (items: any[]) => { commands.push(...items); return []; }, get: async () => ({ status: async () => ({ status: "running" }) }) },
+      IMPORT_WORKFLOW: { createBatch: async (items: any[]) => { business.push(...items); created = true; throw new Error("creation response lost"); }, get: async () => { if (!created) throw new Error("instance.not_found"); return { status: async () => ({ status: "running" }) }; } },
+    } as unknown as Env;
+    const step = retryingStep() as unknown as WorkflowStep;
+    vi.spyOn(icloud, "createICloudClient").mockReturnValue(harness.source);
+    vi.spyOn(marker, "createMarkerDetector").mockReturnValue(fakeMarkerDetector);
+    vi.spyOn(products, "createAirtableProductsClient").mockReturnValue(harness.deps.airtable);
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (String(url).startsWith(recaptureUrl)) {
+        const request = new URL(String(url));
+        if (init?.method === "PATCH") {
+          expect(String(url)).toBe(recaptureUrl);
+          const { records, performUpsert } = JSON.parse(String(init.body));
+          expect(performUpsert).toEqual({ fieldsToMergeOn: ["System Group ID"] });
+          expect(records).toHaveLength(1);
+          const row = { id: "rec-fixture", fields: records[0].fields };
+          expect(recaptures).toHaveLength(0);
+          recaptures.push(row);
+          return Response.json({ records: [row] });
+        }
+        if (String(url) === `${recaptureUrl}/rec-fixture`) return Response.json(recaptures[0]);
+        expect(request.searchParams.get("filterByFormula")).toBe(`{System Group ID} = "${groupHash}"`);
+        return Response.json({ records: recaptures });
+      }
+      if (String(url).includes("/member/")) return Response.json({ userId: "U1", displayName: "Tester" });
+      if (!String(url).endsWith("/message/reply")) throw new Error(`unexpected fetch ${url}`);
+      replies.push(JSON.parse(String(init?.body)));
+      if (replies.length === 1) throw new Error("start response lost");
+      return Response.json({});
+    });
+    const admit = async (eventId: string, text: string, groupId = group) => {
+      const body = JSON.stringify({ events: [{ type: "message", webhookEventId: eventId, replyToken: `reply-${eventId}`, source: { type: "group", groupId, userId: "U1" }, message: { type: "text", id: `m-${eventId}`, text } }] });
+      const key = await crypto.subtle.importKey("raw", new TextEncoder().encode("secret"), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+      const signature = btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(body)))));
+      expect((await handleLineRoute(new Request("https://app/line/webhook", { method: "POST", headers: { "x-line-signature": signature }, body }), local, {} as ExecutionContext)).status).toBe(200);
+    };
+    const runCommand = (item: any) => LineCommandWorkflow.prototype.run.call({ env: local } as unknown as LineCommandWorkflow, { payload: item.params, instanceId: item.id } as any, step);
+    try {
+      await admit(id, "/upload");
+      expect(await runCommand(commands[0])).toEqual({ status: "uncertain" });
+      await admit(id, "/upload");
+      expect(await runCommand(commands[1])).toEqual({ status: "duplicate" });
+      expect(business).toHaveLength(1);
+      expect(business[0].params).toMatchObject({ sourceAlbumId: album, trigger: "line", trustedEventId: id, replyGroupId: group });
+      const result = await ImportWorkflow.prototype.run.call({ env: local } as unknown as ImportWorkflow, { payload: business[0].params, instanceId: business[0].id } as any, step);
+
+      expect(result).toMatchObject({
+        succeededProductIds: ["A-501"],
+        failedGroups: [{ errorCode: "empty_recapture" }],
+      });
+      expect(recaptures).toHaveLength(0);
+      expect(await local.DB.prepare("SELECT id FROM product_groups WHERE group_hash=?")
+        .bind(groupHash).first()).toBeNull();
+
+      const priorId = "legacy-recapture-" + id;
+      const originalRunId = business[0].params.importRunId;
+      if (previousState !== "fresh") {
+        const ambiguous = previousState === "ambiguous";
+        await local.DB.prepare(`INSERT INTO product_groups
+          (id, import_run_id, ordinal, group_hash, state, first_photo_id, last_photo_id,
+           attempt_count, failure_reason, created_at, updated_at)
+          VALUES (?, ?, 1, ?, 'failed', 'recapture-marker', ?, ?, ?, '2026-09-01T09:00:00Z', '2026-09-01T09:00:00Z')`)
+          .bind(priorId, originalRunId, groupHash, ambiguous ? "old-photo" : "recapture-marker",
+            ambiguous ? 1 : 0, ambiguous ? "airtable_recapture_verification_failed" : "empty_recapture").run();
+        await local.DB.prepare(`INSERT INTO product_group_image_members
+          SELECT ?, 0, apple_photo_id, r2_key FROM photo_assets WHERE source_album_id=? AND apple_photo_id='recapture-marker'`)
+          .bind(priorId, album).run();
+        if (ambiguous) {
+          await local.DB.prepare("INSERT INTO product_group_image_members VALUES (?, 1, 'old-photo', 'assets/old.jpg')")
+            .bind(priorId).run();
+        }
+      }
+
+      harness.source.setSpecs([...specs, { id: "recapture-front" }, ...productGroupOf(9, 2)]);
+      const followupId = crypto.randomUUID();
+      await admit(followupId, "/upload");
+      expect(await runCommand(commands[2])).toEqual({ status: "accepted" });
+      expect(business).toHaveLength(2);
+      const outcome = await ImportWorkflow.prototype.run.call(
+        { env: local } as unknown as ImportWorkflow,
+        { payload: business[1].params, instanceId: business[1].id } as any, step,
+      );
+      expect(outcome).toMatchObject({ succeededProductIds: ["A-502"] });
+      const saved = await local.DB.prepare(
+        "SELECT id, import_run_id, state, last_photo_id, failure_reason FROM product_groups WHERE group_hash=?",
+      ).bind(groupHash).first<{ id: string }>();
+      const members = await local.DB.prepare(
+        "SELECT apple_photo_id FROM product_group_image_members WHERE group_id=? ORDER BY ordinal",
+      ).bind(saved!.id).all();
+      if (previousState === "ambiguous") {
+        expect(outcome).toMatchObject({
+          failedGroups: [{ groupId: priorId, productId: null, errorCode: "recapture_membership_changed" }],
+        });
+        expect(recaptures).toHaveLength(0);
+        expect(saved).toMatchObject({
+          id: priorId, import_run_id: originalRunId, state: "failed",
+          last_photo_id: "old-photo", failure_reason: "airtable_recapture_verification_failed",
+        });
+        expect(members.results).toEqual([{ apple_photo_id: "recapture-marker" }, { apple_photo_id: "old-photo" }]);
+      } else {
+        expect(outcome).toMatchObject({ succeededRecaptureCount: 1, failedGroups: [] });
+        expect(recaptures).toMatchObject([{ fields: { "System Group ID": groupHash, "Expected Photo Count": 1 } }]);
+        expect(saved).toMatchObject({
+          ...(previousState === "legacy empty" ? { id: priorId } : {}),
+          import_run_id: business[1].params.importRunId, state: "succeeded", last_photo_id: "recapture-front",
+        });
+        expect(members.results).toEqual([{ apple_photo_id: "recapture-marker" }, { apple_photo_id: "recapture-front" }]);
+      }
+      await admit(followupId, "/upload");
+      expect(await runCommand(commands[3])).toEqual({ status: "duplicate" });
+      expect(business).toHaveLength(2);
+      expect(harness.created.size).toBe(2);
+      expect(recaptures).toHaveLength(previousState === "ambiguous" ? 0 : 1);
+    } finally { vi.restoreAllMocks(); }
+  });
 
   it.each(["none", "recording", "legacy", "finalization", "uncached-finalization", "transaction", "legacy-terminal"])("delivers a mixed upload summary with interruption: %s", async (mode) => {
     const interrupt = mode !== "none" && mode !== "legacy-terminal";

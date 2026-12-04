@@ -162,3 +162,90 @@ export function createAirtableProductsClient(config: {
     },
   };
 }
+
+const RecaptureResponseSchema = z.object({
+  id: z.string().min(1),
+  fields: z.object({
+    "System Group ID": z.string(),
+    "Upload Date": z.string(),
+    "Expected Photo Count": z.number().int().positive().optional(),
+    "Recapture Images": z.array(z.object({ filename: z.string(), url: z.string().url() })).optional(),
+    "Merge Plan": z.string().optional(),
+    "Applied At": z.string().optional(),
+  }),
+});
+
+
+export interface AirtableRecapturesClient {
+  saveRecapture(payload: Omit<AirtableProductPayload, "productId">): Promise<string>;
+}
+
+
+export function createAirtableRecapturesClient(config: {
+  baseId: string;
+  tableId: string;
+  token: string;
+  fetch: Fetcher;
+}): AirtableRecapturesClient {
+  const url = `https://api.airtable.com/v0/${config.baseId}/${config.tableId}`;
+  const headers = {
+    Authorization: `Bearer ${config.token}`,
+    "content-type": "application/json",
+  };
+
+  return {
+    async saveRecapture({ systemGroupId, uploadDate, productImages }) {
+      const matches = ({ fields }: z.infer<typeof RecaptureResponseSchema>) => {
+        const images = fields["Recapture Images"] ?? [];
+        return fields["System Group ID"] === systemGroupId
+          && fields["Upload Date"] === uploadDate
+          && fields["Expected Photo Count"] === productImages.length
+          && images.length === productImages.length
+          && images.every((image, index) => image.filename === productImages[index]?.filename);
+      };
+      const lookup = new URL(url);
+      lookup.searchParams.set("filterByFormula", `{System Group ID} = ${JSON.stringify(systemGroupId)}`);
+      lookup.searchParams.set("maxRecords", "2");
+      const found = await config.fetch(lookup.toString(), { headers });
+      if (!found.ok) await throwOnError(found, "recapture_find");
+      const existing = await parseAirtableJson(found, z.object({
+        records: z.array(RecaptureResponseSchema),
+      }), "recapture_find");
+      if (existing.records.length > 1) {
+        throw new OperationalError("airtable_duplicate_recapture", "More than one row has this recapture ID", false);
+      }
+      const record = existing.records[0];
+      if (record && matches(record)) return record.id;
+      if (record && (record.fields["Merge Plan"] || record.fields["Applied At"])) {
+        throw new OperationalError("airtable_recapture_already_reviewed", "Cannot update a recapture after merge has started", false);
+      }
+
+      const saved = await config.fetch(url, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          performUpsert: { fieldsToMergeOn: ["System Group ID"] },
+          records: [{
+            fields: {
+              "System Group ID": systemGroupId,
+              "Upload Date": uploadDate,
+              "Expected Photo Count": productImages.length,
+              "Recapture Images": productImages,
+            },
+          }],
+        }),
+      });
+      if (!saved.ok) await throwOnError(saved, "recapture_save");
+      const { records: [{ id }] } = await parseAirtableJson(
+        saved, z.object({ records: z.tuple([CreateResponseSchema]) }), "recapture_save",
+      );
+      const response = await config.fetch(`${url}/${id}`, { headers });
+      if (!response.ok) await throwOnError(response, "recapture_verify");
+      const verified = await parseAirtableJson(response, RecaptureResponseSchema, "recapture_verify");
+      if (verified.id !== id || !matches(verified)) {
+        throw new OperationalError("airtable_recapture_verification_failed", "Airtable recapture photos are incomplete or out of order", true);
+      }
+      return id;
+    },
+  };
+}

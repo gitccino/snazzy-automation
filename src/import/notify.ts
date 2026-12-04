@@ -10,6 +10,8 @@ export interface ImportSummaryInput {
 function failureReason(errorCode: string): string {
   if (errorCode === "historical_group_unavailable") return "ไม่พบภาพกลุ่มเดิมในอัลบั้ม กรุณาให้เจ้าของตรวจสอบ";
   if (errorCode === "confirmed_group_membership_changed") return "ภาพในกลุ่มที่ยืนยันแล้วเปลี่ยนไป กรุณาให้เจ้าของตรวจสอบ";
+  if (errorCode === "recapture_membership_changed") return "รูปถ่ายใหม่ในกลุ่มเดิมเปลี่ยนไป กรุณาให้เจ้าของตรวจสอบ";
+  if (errorCode === "empty_recapture") return "ไม่พบรูปหลังมาร์กเกอร์ถ่ายใหม่ กรุณาเพิ่มรูปแล้วลองอีกครั้ง";
   if (errorCode === "airtable_create_unconfirmed") return "ไม่สามารถยืนยันการสร้างสินค้าใน Airtable กรุณาให้เจ้าของตรวจสอบ";
   if (errorCode === "airtable_rate_limited") return "Airtable จำกัดจำนวนคำขอชั่วคราว";
   if (errorCode === "airtable_verification_failed") return "ข้อมูลหรือภาพสินค้าใน Airtable ยังไม่ครบ";
@@ -24,14 +26,16 @@ export function buildImportSummaryMessage(input: ImportSummaryInput): string {
   const historicalHolds = result.failedGroups.length - newFailures;
   const lines = [
     `นำเข้ารูปภาพ — ${nowThaiText}`,
-    result.succeededProductIds.length === 0 && result.failedGroups.length === 0 && orphanRange === null
+    result.succeededProductIds.length + (result.succeededRecaptureCount ?? 0) === 0 && result.failedGroups.length === 0 && orphanRange === null
       ? "ไม่มีสินค้าใหม่ให้นำเข้า"
-      : `สำเร็จ ${result.succeededProductIds.length} รายการ`,
+      : `สำเร็จ ${result.succeededProductIds.length + (result.succeededRecaptureCount ?? 0)} รายการ`,
   ];
 
   if (result.succeededProductIds.length > 0) {
     lines.push(result.succeededProductIds.join(", "));
   }
+
+  if (result.succeededRecaptureCount) lines.push(`บันทึกรูปถ่ายใหม่เพื่อรอจับคู่ ${result.succeededRecaptureCount} รายการ`);
 
   if (result.failedGroups.length > 0) {
     if (newFailures) lines.push(`ล้มเหลว ${newFailures} รายการ`);
@@ -40,7 +44,7 @@ export function buildImportSummaryMessage(input: ImportSummaryInput): string {
       const productLabel = failure.productId ?? `อ้างอิง ${failure.groupId}`;
       lines.push(`- ${productLabel}: ${failureReason(failure.errorCode)}`);
     }
-    if (result.failedGroups.some(failure => !["confirmed_group_membership_changed", "airtable_create_unconfirmed", "historical_group_unavailable"].includes(failure.errorCode))) lines.push("รายการที่แก้ไขแล้ว พิมพ์ /upload เพื่อลองใหม่");
+    if (result.failedGroups.some(failure => !["confirmed_group_membership_changed", "recapture_membership_changed", "airtable_create_unconfirmed", "historical_group_unavailable"].includes(failure.errorCode))) lines.push("รายการที่แก้ไขแล้ว พิมพ์ /upload เพื่อลองใหม่");
   }
 
   if (result.ignoredGroupCount) {
@@ -58,14 +62,15 @@ export function buildImportSummaryMessage(input: ImportSummaryInput): string {
 
 export function buildImportSummaryCard(input: ImportSummaryInput, publicBaseUrl: string): Record<string, unknown> {
   const { result, orphanRange, nowThaiText } = input;
-  const succeeded = result.succeededProductIds.length;
+  const succeededProducts = result.succeededProductIds.length;
+  const succeeded = succeededProducts + (result.succeededRecaptureCount ?? 0);
   const failed = result.failedGroups.filter(failure => failure.errorCode !== "historical_group_unavailable").length;
   const historicalHolds = result.failedGroups.length - failed;
   const needsAttention = failed > 0 || historicalHolds > 0 || orphanRange !== null;
   const title = needsAttention
     ? succeeded > 0 ? "นำเข้าสำเร็จบางรายการ" : failed > 0 ? "นำเข้าไม่สำเร็จ" : historicalHolds > 0 ? "มีรายการเดิมรอตรวจสอบ" : "ยังไม่มีสินค้าที่นำเข้าได้"
-    : succeeded > 0 ? "นำเข้าสินค้าสำเร็จ"
-    : "ไม่มีสินค้าใหม่ให้นำเข้า";
+    : succeededProducts > 0 ? "นำเข้าสินค้าสำเร็จ"
+    : result.succeededRecaptureCount ? "บันทึกรูปถ่ายใหม่สำเร็จ" : "ไม่มีสินค้าใหม่ให้นำเข้า";
   const icon = needsAttention ? "alert-v1" : succeeded ? "check-green-v2" : "image-v1";
   const text = (value: string, color = "#2C2C2C", size = "sm") => ({
     type: "text", text: value, color, size, wrap: true,
@@ -90,16 +95,17 @@ export function buildImportSummaryCard(input: ImportSummaryInput, publicBaseUrl:
       ],
     },
   ];
+  if (result.succeededRecaptureCount) contents.push(text(`บันทึกรูปถ่ายใหม่เพื่อรอจับคู่ ${result.succeededRecaptureCount} รายการ`));
   if (result.ignoredGroupCount) {
     contents.push({ ...text(`ข้ามสินค้าซ้ำ ${result.ignoredGroupCount} รายการ`, "#949494"), margin: "lg" });
   }
   if (historicalHolds) contents.push({ ...text(`รายการเดิมรอเจ้าของตรวจสอบ ${historicalHolds} รายการ`, "#949494"), margin: "lg" });
-  if (succeeded) {
+  if (succeededProducts) {
     // ponytail: keep one card compact; paginate if users need full large-run lists in LINE.
     const ids = result.succeededProductIds.slice(0, 40).join(", ");
     contents.push({
       type: "box", layout: "vertical", margin: "xl", spacing: "sm",
-      contents: [text("สินค้าที่นำเข้าแล้ว", "#949494"), text(ids + (succeeded > 40 ? `\nและอีก ${succeeded - 40} รายการ` : ""))],
+      contents: [text("สินค้าที่นำเข้าแล้ว", "#949494"), text(ids + (succeededProducts > 40 ? `\nและอีก ${succeededProducts - 40} รายการ` : ""))],
     });
   }
   if (result.failedGroups.length) {
@@ -117,7 +123,7 @@ export function buildImportSummaryCard(input: ImportSummaryInput, publicBaseUrl:
         ...(result.failedGroups.length > 10 ? [text(`และอีก ${result.failedGroups.length - 10} รายการที่ต้องตรวจสอบ`, "#949494")] : []),
       ],
     });
-    if (result.failedGroups.some(failure => !["confirmed_group_membership_changed", "airtable_create_unconfirmed", "historical_group_unavailable"].includes(failure.errorCode))) contents.push({ ...text("รายการที่แก้ไขแล้ว พิมพ์ /upload เพื่อลองใหม่", "#949494", "xs"), margin: "xl" });
+    if (result.failedGroups.some(failure => !["confirmed_group_membership_changed", "recapture_membership_changed", "airtable_create_unconfirmed", "historical_group_unavailable"].includes(failure.errorCode))) contents.push({ ...text("รายการที่แก้ไขแล้ว พิมพ์ /upload เพื่อลองใหม่", "#949494", "xs"), margin: "xl" });
   }
   if (orphanRange) {
     contents.push({ ...text(`พบภาพ ${orphanRange.count} ภาพก่อนมาร์กเกอร์แรก\nเพิ่มมาร์กเกอร์ก่อนภาพสินค้า แล้วลอง /upload อีกครั้ง`, "#949494", "xs"), margin: "xl" });

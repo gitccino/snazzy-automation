@@ -38,6 +38,10 @@ export function ignoreMarkerJpegBytes(): Uint8Array {
   return qrJpeg("SNAZZY_IGNORE_START_V1");
 }
 
+export function recaptureMarkerJpegBytes(): Uint8Array {
+  return qrJpeg("SNAZZY_RECAPTURE_START_V1");
+}
+
 export function wrongPayloadJpegBytes(): Uint8Array {
   return qrJpeg(WRONG_PAYLOAD);
 }
