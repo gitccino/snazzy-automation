@@ -20,6 +20,11 @@
       "service": "snazzy-automation-staging",
       "entrypoint": "SettingsService",
     },
+    {
+      "binding": "DISPATCH_SERVICE",
+      "service": "snazzy-automation-staging",
+      "entrypoint": "DispatchService"
+    }
   ],
   "env": {
     "production": {
@@ -35,6 +40,11 @@
           "binding": "SETTINGS_SERVICE",
           "service": "snazzy-automation-production",
           "entrypoint": "SettingsService"
+        },
+        {
+          "binding": "DISPATCH_SERVICE",
+          "service": "snazzy-automation-production",
+          "entrypoint": "DispatchService"
         }
       ]
     }

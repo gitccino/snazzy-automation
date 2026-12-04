@@ -1,0 +1,73 @@
+import { z } from "zod";
+
+export const stages = ["waiting", "preparing", "ready", "sent"] as const;
+export const stageLabels = {
+  waiting: "รอเตรียม",
+  preparing: "กำลังเตรียม",
+  ready: "พร้อมส่ง",
+  sent: "ส่งแล้ว",
+} satisfies Record<Stage, string>;
+export type Stage = (typeof stages)[number];
+const timestamp = z
+  .string()
+  .refine((value) => Number.isFinite(Date.parse(value)));
+export const jobSchema = z.object({
+  id: z.string(),
+  productId: z.string(),
+  methodId: z.string(),
+  stage: z.enum(stages),
+  submitter: z.string(),
+  scheduledAt: timestamp.nullable(),
+  recordedAt: timestamp,
+  claimedBy: z.string().nullable(),
+  version: z.number().int().nonnegative(),
+});
+export const snapshotSchema = z.object({
+  scope: z.string(),
+  revision: z.number().int().nonnegative(),
+  day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  methods: z.array(z.object({ id: z.string(), label: z.string() })),
+  jobs: z.array(jobSchema),
+});
+export const detailSchema = jobSchema.extend({
+  originalText: z.string().nullable(),
+});
+export const revisionSchema = snapshotSchema.pick({
+  scope: true,
+  revision: true,
+  day: true,
+});
+export type DispatchJob = z.infer<typeof jobSchema>;
+export type DispatchSnapshot = z.infer<typeof snapshotSchema>;
+export type DispatchDetail = z.infer<typeof detailSchema>;
+export type JobPatch = {
+  version: number;
+  stage?: Stage;
+  methodId?: string;
+  scheduledAt?: string | null;
+};
+export function bangkokDay(date: Date | string = new Date()): string {
+  return new Date(new Date(date).getTime() + 7 * 3_600_000)
+    .toISOString()
+    .slice(0, 10);
+}
+export function jobIsFuture(job: DispatchJob, day: string): boolean {
+  return job.scheduledAt !== null && bangkokDay(job.scheduledAt) > day;
+}
+export function clockTime(value: string): string {
+  return new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Bangkok",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(new Date(value));
+}
+export function dateLabel(day: string): string {
+  const date = new Date(`${day}T12:00:00+07:00`);
+  const weekday = new Intl.DateTimeFormat("th-TH", {
+    timeZone: "Asia/Bangkok",
+    weekday: "long",
+  })
+    .format(date)
+    .replace(/^วัน/, "");
+  return `${weekday} ${new Intl.DateTimeFormat("th-TH", { timeZone: "Asia/Bangkok", day: "numeric", month: "long", year: "numeric" }).format(date)}`;
+}
