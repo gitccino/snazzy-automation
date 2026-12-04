@@ -27,7 +27,6 @@ import type {
 } from "@dnd-kit/core"
 import {
   closestCenter,
-  defaultDropAnimationSideEffects,
   DndContext,
   DragOverlay,
   getFirstCollision,
@@ -113,15 +112,8 @@ const IsOverlayContext = createContext(false)
 const animateLayoutChanges: AnimateLayoutChanges = (args) =>
   defaultAnimateLayoutChanges({ ...args, wasDragging: true })
 
-const dropAnimationConfig: DropAnimation = {
-  sideEffects: defaultDropAnimationSideEffects({
-    styles: {
-      active: {
-        opacity: "0.4",
-      },
-    },
-  }),
-}
+// Only animate the overlay. An interrupted animation may skip DOM style cleanup.
+const dropAnimationConfig: DropAnimation = { sideEffects: undefined }
 
 /**
  * Client-mount gate for the `createPortal` call in KanbanOverlay, which needs
@@ -744,7 +736,7 @@ function KanbanColumn({
         "data-slot": "kanban-column",
         "data-value": value,
         "data-dragging": isSortableDragging,
-        "data-disabled": disabled,
+        "data-disabled": disabled || undefined,
         ref: setNodeRef,
         style,
         className: cn(
@@ -794,7 +786,7 @@ function KanbanColumnHandle({
   const defaultProps = {
     "data-slot": "kanban-column-handle",
     "data-dragging": isDragging,
-    "data-disabled": disabled,
+    "data-disabled": disabled || undefined,
     ...attributes,
     ...listeners,
     className: cn(
@@ -863,7 +855,7 @@ function KanbanItem({
         "data-slot": "kanban-item",
         "data-value": value,
         "data-dragging": isSortableDragging,
-        "data-disabled": disabled,
+        "data-disabled": disabled || undefined,
         ref: setNodeRef,
         style,
         className: cn(
@@ -906,7 +898,7 @@ function KanbanItemHandle({
   const defaultProps = {
     "data-slot": "kanban-item-handle",
     "data-dragging": isDragging,
-    "data-disabled": disabled,
+    "data-disabled": disabled || undefined,
     ...attributes,
     ...listeners,
     ref: activatorRef,
