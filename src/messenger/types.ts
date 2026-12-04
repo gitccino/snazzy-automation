@@ -5,6 +5,7 @@ export type MessengerCommand =
       scheduledAt: string;
       scheduleType: "Immediate" | "Scheduled";
     }
+  | { type: "delivery-register"; productId: string }
   | { type: "mess-overview"; day: string; page: number };
 export type MessengerInput =
   | { ok: true; command: MessengerCommand }
@@ -15,6 +16,7 @@ export type DeliveryConnection = {
   deliveriesTableId: string;
 };
 export interface Delivery {
+  version?: number;
   id: string;
   recordId: string;
   productRecordId: string;
@@ -36,6 +38,7 @@ export interface Delivery {
 export type CreateDelivery = Omit<
   Delivery,
   | "recordId"
+  | "version"
   | "status"
   | "completedAt"
   | "completedByUserId"
@@ -48,6 +51,7 @@ export type ActionBinding = {
   sourceGroupId?: string;
   scheduledDay?: string;
   completionCycle?: string | null;
+  dispatchVersion?: number;
   token: string;
   kind: "complete" | "quote";
   deliveryId: string;
@@ -90,6 +94,8 @@ export type CompletionIntent = {
   completion: Completion;
 };
 export interface MessengerDeps {
+  legacyConnection?: DeliveryConnection;
+  dispatch?: ReturnType<typeof import("./dispatch-store").createDispatchStore>;
   connection: DeliveryConnection;
   airtable: ReturnType<typeof import("./airtable").createMessengerAirtable>;
   repo: ReturnType<typeof import("./repository").createMessengerRepository>;

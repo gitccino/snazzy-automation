@@ -1,3 +1,4 @@
+import { createDispatchStore } from "../messenger/dispatch-store";
 import { isDirectMessengerQuote, replyMessengerQuote } from "../messenger/quote-reply";
 import { productFieldFetch, productFields } from '../shared/product-field-map';
 import { lookupProductAlbum } from "../db/album-lookup";
@@ -96,11 +97,10 @@ export async function handleLineRoute(
     return new Response("invalid payload", { status: 400 });
   }
 
-  events = events.map(event => event.type === "queue-trigger" ? event : sanitizeMessengerEvent(event));
   const receivedAt = new Date(receiptTime).toISOString();
 
   if (override !== undefined) {
-    ctx.waitUntil(override.process(events));
+    ctx.waitUntil(override.process(events.map(event => event.type === "queue-trigger" ? event : sanitizeMessengerEvent(event))));
     return new Response("ok");
   }
 
@@ -110,8 +110,21 @@ export async function handleLineRoute(
     const accepted = events.filter((event) =>
       config.lineAllowedGroupIds.includes(event.source.groupId),
     );
+    const dispatch = createDispatchStore(env.DB);
+    const dispatchActive = await dispatch.ready();
+    for (const event of accepted) {
+      if (dispatchActive && event.type === "message") {
+        const sanitized = sanitizeMessengerEvent(event);
+        const parsed = sanitized.type === "message" ? sanitized.messenger : undefined;
+        if (parsed?.ok && (parsed.command.type === "mess-register" || parsed.command.type === "delivery-register")) {
+          await dispatch.capture({eventId: event.webhookEventId, groupId: event.source.groupId,
+            messageId: event.message.id, text: event.message.text});
+        }
+      }
+    }
+    const safe = accepted.map(event => event.type === "queue-trigger" ? event : sanitizeMessengerEvent(event));
     const ordinary: typeof accepted = [];
-    const quotes = accepted.filter(isDirectMessengerQuote);
+    const quotes = safe.filter(isDirectMessengerQuote);
     // One shared receipt-based budget leaves time for durable handoff before
     // LINE's acknowledgement deadline. Other events enqueue while reads run.
     const outcomes: (boolean | undefined)[] = quotes.map(() => undefined);
@@ -172,7 +185,7 @@ export async function handleLineRoute(
         }
       }
     };
-    for (const event of accepted) {
+    for (const event of safe) {
       if (isDirectMessengerQuote(event)) continue;
       const parsed = event.type === "message" ? parseLineCommand(event.message.text) : null;
       if (!parsed?.ok || (parsed.command.type !== "docs" && parsed.command.type !== "upload")) {
@@ -367,26 +380,59 @@ export async function createWebhookDeps(
       },
     },
   );
-  const connection = config.airtableMessengerDeliveriesTableId ? {baseId:config.airtableBaseId,productsTableId:config.airtableProductsTableId,deliveriesTableId:config.airtableMessengerDeliveriesTableId} : null;
+  const dispatch = createDispatchStore(env.DB);
+  const dispatchActive = await dispatch.ready().catch(error => {
+    // A legacy installation without Messenger can still serve unrelated commands
+    // when a read-only D1 adjunct is unavailable; never fall back to Airtable delivery writes.
+    if (env.CONFIGURATION_MODE !== "d1" && !config.airtableMessengerDeliveriesTableId) return false;
+    throw error;
+  });
+  type RuntimeConfig = typeof config;
+  function deliveryConnection(current: RuntimeConfig, active: boolean) {
+    const deliveriesTableId = active ? "dispatch-d1" : current.airtableMessengerDeliveriesTableId;
+    return deliveriesTableId ? {
+      baseId: current.airtableBaseId,
+      productsTableId: current.airtableProductsTableId,
+      deliveriesTableId,
+    } : null;
+  }
+  const connection = deliveryConnection(config, dispatchActive);
+  const legacyConnection = dispatchActive ? deliveryConnection(config, false) : null;
   return {
-    ...(connection ? {messenger:{connection,airtable:createMessengerAirtable({connection,token:env.AIRTABLE_TOKEN,fetch:fetcher}),repo:createMessengerRepository(env.DB),clock,ids,
-      profile:(groupId:string,userId:string)=>line.getGroupMemberProfile(groupId,userId),
-      async groupName(groupId: string) {
-        const response = await fetcher(
-          `https://api.line.me/v2/bot/group/${encodeURIComponent(groupId)}/summary`,
-          {
-            headers: { Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` },
-            signal: AbortSignal.timeout(1500),
-          },
-        );
-        if (!response.ok) throw new Error("LINE group summary unavailable");
-        const body = await response.json() as { groupName?: unknown };
-        if (typeof body.groupName !== "string" || !body.groupName.trim())
-          throw new Error("LINE group summary invalid");
-        return body.groupName;
+    ...(connection ? {
+      messenger: {
+        ...(dispatchActive ? { dispatch } : {}),
+        ...(legacyConnection ? { legacyConnection } : {}),
+        connection,
+        airtable: createMessengerAirtable({ connection, token: env.AIRTABLE_TOKEN, fetch: fetcher }),
+        repo: createMessengerRepository(env.DB),
+        clock,
+        ids,
+        profile: (groupId: string, userId: string) => line.getGroupMemberProfile(groupId, userId),
+        async groupName(groupId: string) {
+          const response = await fetcher(
+            `https://api.line.me/v2/bot/group/${encodeURIComponent(groupId)}/summary`,
+            {
+              headers: { Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` },
+              signal: AbortSignal.timeout(1500),
+            },
+          );
+          if (!response.ok) throw new Error("LINE group summary unavailable");
+          const body = await response.json() as { groupName?: unknown };
+          if (typeof body.groupName !== "string" || !body.groupName.trim())
+            throw new Error("LINE group summary invalid");
+          return body.groupName;
+        },
+        async currentPolicy() {
+          const current = (await loadSettingsSnapshot(env)).config;
+          return {
+            allowedGroupIds: current.lineAllowedGroupIds,
+            completionUserIds: current.messengerCompletionUserIds,
+            connection: deliveryConnection(current, await dispatch.ready()),
+          };
+        },
       },
-      async currentPolicy(){const current=(await loadSettingsSnapshot(env)).config;return {allowedGroupIds:current.lineAllowedGroupIds,completionUserIds:current.messengerCompletionUserIds,connection:current.airtableMessengerDeliveriesTableId?{baseId:current.airtableBaseId,productsTableId:current.airtableProductsTableId,deliveriesTableId:current.airtableMessengerDeliveriesTableId}:null};}
-    }} : {}),
+    } : {}),
     mutation,
     context: operationContext,
     publicBaseUrl: config.publicBaseUrl,

@@ -60,7 +60,7 @@ export async function getOverview(
   if (!policy) return unavailable();
   if (!validDay(day) || !Number.isSafeInteger(page) || page < 1)
     return message("⚠️ วันที่หรือหน้ารายการไม่ถูกต้อง");
-  const all = await deps.airtable.listOverview(policy.allowedGroupIds, day);
+  const all = await (deps.dispatch ?? deps.airtable).listOverview(policy.allowedGroupIds, day);
   if (
     all.some(
       (d) =>
@@ -100,6 +100,7 @@ export async function getOverview(
       day,
       page,
       connection: deps.connection,
+      ...(d.version !== undefined ? { dispatchVersion: d.version } : {}),
     };
     if (quote)
       await deps.repo.putAction({ ...binding, token: quote, kind: "quote" });
@@ -143,7 +144,7 @@ export async function getOverview(
 }
 
 export async function registerDelivery(
-  command: Extract<MessengerCommand, { type: "mess-register" }>,
+  command: Extract<MessengerCommand, { type: "mess-register" | "delivery-register" }>,
   source: {
     eventId: string;
     messageId: string;
@@ -154,7 +155,12 @@ export async function registerDelivery(
   },
   deps: MessengerDeps,
 ): Promise<MessengerResult> {
-  if (!(await policyFor(source.groupId, deps))) return unavailable();
+  if (!(await policyFor(source.groupId, deps))) {
+    await deps.dispatch?.discardCapture(source.eventId);
+    return unavailable();
+  }
+  if (deps.dispatch) return registerDispatch(command, source, deps);
+  if (command.type === "delivery-register") return message("⚠️ ระบบจัดส่งยังไม่พร้อมใช้งาน");
   const day = bangkokDay(Date.parse(command.scheduledAt));
   const prior = await deps.repo.findRegistration(
     deps.connection,
@@ -212,6 +218,55 @@ export async function registerDelivery(
     },
   });
   return reconcileRegistration(intent, source, deps);
+}
+
+async function registerDispatch(
+  command: Extract<MessengerCommand, { type: "mess-register" | "delivery-register" }>,
+  source: { eventId: string; messageId: string; timestamp: number; quoteToken: string | null; groupId: string; userId: string },
+  deps: MessengerDeps,
+): Promise<MessengerResult> {
+  const store = deps.dispatch;
+  if (!store || !(await store.ready())) return unavailable();
+  const observed = await store.findBySourceEvent(source.eventId);
+  if (observed) {
+    if (observed.sourceGroupId !== source.groupId || observed.productId !== command.productId ||
+      observed.sourceMessageId !== source.messageId) return unavailable();
+    await store.discardCapture(source.eventId);
+    return message(`บันทึกรายการจัดส่ง ${observed.productId} แล้ว`);
+  }
+  const methodId = command.type === "mess-register" ? "messenger" : await store.methodForEvent(source.eventId);
+  if (!methodId || (command.type === "delivery-register" && methodId === "messenger")) {
+    await store.discardCapture(source.eventId);
+    return message("⚠️ กรุณาระบุวิธีส่ง J&T หรือ EMS เพียงวิธีเดียว (แมสเซนเจอร์ใช้ /mess)");
+  }
+  const scheduledAt = command.type === "mess-register" ? command.scheduledAt : null;
+  const day = bangkokDay(Date.parse(scheduledAt ?? new Date(source.timestamp).toISOString()));
+  const existing = await store.findDuplicate(source.groupId, day, command.productId);
+  if (existing) {
+    await store.discardCapture(source.eventId);
+    return message(existing.sourceEventId === source.eventId
+      ? `บันทึกรายการจัดส่ง ${existing.productId} แล้ว`
+      : `มีรายการจัดส่ง ${existing.productId} สำหรับวันที่ ${day.split("-").reverse().join("/")} แล้ว${existing.status === "Done" ? " · ✓ เสร็จสิ้น" : ""}`);
+  }
+  const product = await deps.airtable.findProduct(command.productId);
+  if (!product) {
+    await store.discardCapture(source.eventId);
+    return message(`⚠️ ไม่พบสินค้า ${command.productId}`);
+  }
+  const profile = await deps.profile(source.groupId, source.userId);
+  if (!profile.displayName.trim()) throw new Error("Messenger profile unavailable");
+  if (!(await policyFor(source.groupId, deps)) || !(await store.ready())) return unavailable();
+  const saved = await store.register({
+    id: deps.ids.next(), productRecordId: product.recordId, productId: command.productId,
+    scheduledAt: scheduledAt ?? new Date(source.timestamp).toISOString(),
+    scheduleType: command.type === "mess-register" ? command.scheduleType : "Immediate",
+    registeredAt: new Date(source.timestamp).toISOString(), responsibleUserId: source.userId,
+    responsibleName: profile.displayName, sourceGroupId: source.groupId,
+    sourceMessageId: source.messageId, sourceEventId: source.eventId, quoteToken: source.quoteToken,
+  }, methodId, scheduledAt);
+  return message(saved.sourceEventId === source.eventId
+    ? `บันทึกรายการจัดส่ง ${saved.productId} แล้ว`
+    : `มีรายการจัดส่ง ${saved.productId} สำหรับวันที่ ${day.split("-").reverse().join("/")} แล้ว`);
 }
 
 async function recordConfirmedObservation(
@@ -281,7 +336,8 @@ export async function handleMessengerAction(
     !binding ||
     binding.kind !== action.kind ||
     binding.groupId !== actor.groupId ||
-    !sameConnection(binding.connection, policy.connection) ||
+    !(sameConnection(binding.connection, policy.connection) ||
+      (deps.dispatch && sameConnection(binding.connection, deps.legacyConnection ?? null))) ||
     !policy.allowedGroupIds.includes(binding.sourceGroupId ?? binding.groupId) ||
     (action.kind === "quote" &&
       (binding.sourceGroupId ?? binding.groupId) !== actor.groupId)
@@ -298,7 +354,7 @@ export async function handleMessengerAction(
       : null;
   let d: Delivery | null;
   try {
-    d = await deps.airtable.get(binding.recordId);
+    d = await (deps.dispatch ?? deps.airtable).get(binding.recordId);
   } catch (error) {
     if (prior && prior.phase !== "prepared") return uncertain();
     throw error;
@@ -332,6 +388,16 @@ export async function handleMessengerAction(
     if (prior && confirmsCompletion(d, prior))
       await recordConfirmedObservation(prior.id, d.recordId, deps);
     return refreshed();
+  }
+  if (deps.dispatch) {
+    const profile = await deps.profile(actor.groupId, actor.userId);
+    if (!profile.displayName.trim()) throw new Error("Messenger profile unavailable");
+    const latest = await policyFor(actor.groupId, deps);
+    if (!latest?.completionUserIds.includes(actor.userId) || !latest.allowedGroupIds.includes(d.sourceGroupId)) return unavailable();
+    const completed = await deps.dispatch.complete(d.recordId, {
+      at: deps.clock.now().toISOString(), userId: actor.userId, name: profile.displayName,
+    }, binding.dispatchVersion);
+    return completed?.status === "Done" ? refreshed() : stale();
   }
   const cycle =
     prior?.phase === "observed"

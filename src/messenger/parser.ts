@@ -17,10 +17,10 @@ export function validDay(day: string): boolean {
   const d = new Date(day + "T00:00:00Z");
   return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === day;
 }
-export function messengerCommandName(text: string): "/mess" | "/mess-overview" | null {
-  const command = /^\/(mess-overview|book|tipwan|mess)(?=\s|$)/.exec(text.trim())?.[1];
+export function messengerCommandName(text: string): "/mess" | "/delivery" | "/mess-overview" | null {
+  const command = /^\/(mess-overview|delivery|book|tipwan|mess)(?=\s|$)/.exec(text.trim())?.[1];
   if (!command) return null;
-  return command === "mess" ? "/mess" : "/mess-overview";
+  return command === "delivery" ? "/delivery" : command === "mess" ? "/mess" : "/mess-overview";
 }
 export function parseMessengerCommand(
   text: string,
@@ -43,6 +43,12 @@ export function parseMessengerCommand(
     return Number.isSafeInteger(page)
       ? { ok: true, command: { type: "mess-overview", day: today, page } }
       : invalid;
+  }
+  if (name === "/delivery") {
+    const body = text.slice(9).replace(/\\r\\n|\\[rn]/g, "\n");
+    const ids = extractProductIds(body);
+    if (ids.malformed || ids.values.length !== 1 || !Number.isSafeInteger(Number(ids.values[0]!.slice(2)))) return invalid;
+    return { ok: true, command: { type: "delivery-register", productId: ids.values[0]! } };
   }
   const body = text.slice(5).replace(/\\r\\n|\\[rn]/g, "\n");
   const ids = extractProductIds(body);
