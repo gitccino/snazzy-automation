@@ -303,12 +303,14 @@ function Kanban<T>({
         return [{ id: overId }]
       }
 
+      if (onMove) return []
+
       // Between droppables: hold the last target so the preview stays put.
       return lastOverIdRef.current != null
         ? [{ id: lastOverIdRef.current }]
         : rectIntersection(args)
     },
-    [columns, getItemValue, isColumn]
+    [columns, getItemValue, isColumn, onMove]
   )
 
   const commitChange = useCallback(
