@@ -1,6 +1,7 @@
 import type { SettingsView } from "../../../src/settings/schema";
 export function sampleView(): SettingsView {
   return {
+    activeICloudSourceId: null,
     nextProductNumber: 100,
     record: {
       schemaVersion: 1,

@@ -6,7 +6,7 @@ import { lineCommandWorkflowId } from '../../src/line/mutation-recovery';
 it('queues a setup failure only for the trusted LINE owner, including replay', async () => {
   const env = testEnv(), eventId = crypto.randomUUID(), groupId = crypto.randomUUID();
   const runId = await lineCommandWorkflowId(eventId);
-  await env.DB.prepare('INSERT INTO line_command_ingress VALUES (?,?,?,?,?)').bind(eventId,groupId,JSON.stringify({type:'upload'}),runId,'now').run();
+  await env.DB.prepare('INSERT INTO line_command_ingress(event_id, group_id, operation, workflow_id, received_at) VALUES (?,?,?,?,?)').bind(eventId,groupId,JSON.stringify({type:'upload'}),runId,'now').run();
   await env.DB.prepare("INSERT INTO import_runs(id,source_album_id,trigger,status,started_at,settings_context_json) VALUES (?,?,'line','running','now',?)").bind(runId,runId,JSON.stringify({replyGroupId:groupId})).run();
   const error = new Error('private setup detail');
   const step = {do: async (name: string, ...args: any[]) => { if (name === 'settings-context') throw error; return args.at(-1)(); }};
@@ -30,7 +30,7 @@ it('repairs a setup notice after outbox insertion fails through a later LINE eve
   const { vi } = await import('vitest');
   const group = 'CtestGroup', eventId = crypto.randomUUID(), runId = await lineCommandWorkflowId(eventId);
   const env = { ...testEnv(), ...createTestEnv() } as any;
-  await env.DB.prepare('INSERT INTO line_command_ingress VALUES (?,?,?,?,?)').bind(eventId,group,JSON.stringify({type:'upload'}),runId,'now').run();
+  await env.DB.prepare('INSERT INTO line_command_ingress(event_id, group_id, operation, workflow_id, received_at) VALUES (?,?,?,?,?)').bind(eventId,group,JSON.stringify({type:'upload'}),runId,'now').run();
   await env.DB.prepare("INSERT INTO import_runs(id,source_album_id,trigger,status,started_at,settings_context_json) VALUES (?,?,'line','running','now',?)").bind(runId,runId,JSON.stringify({replyGroupId:group})).run();
   await env.DB.exec("CREATE TRIGGER fail_early_import_outbox BEFORE INSERT ON line_result_outbox BEGIN SELECT RAISE(FAIL, 'injected'); END");
   const step = {do: async (name: string, ...args: any[]) => { if (name === 'settings-context') throw new Error('private setup detail'); return args.at(-1)(); }};

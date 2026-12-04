@@ -51,6 +51,17 @@ export async function saveSettingsSection(
       !request.acknowledgeAirtableChange
     )
       return { ok: false, code: "confirmation_required" };
+    const activeId = current.settings.ICLOUD_ACTIVE_SOURCE_ID;
+    if (activeId && changedKeys.includes("FIRST_IMPORT_CUTOFF_DATE"))
+      return { ok: false, code: "invalid_settings" };
+    if (changedKeys.includes("ICLOUD_ALBUMS")) {
+      const previous = new Map(current.settings.ICLOUD_ALBUMS.map(album => [album.sourceAlbumId, album]));
+      if (candidate.ICLOUD_ALBUMS.length !== previous.size || candidate.ICLOUD_ALBUMS.some(album => {
+        const original = previous.get(album.sourceAlbumId);
+        return !original || album.url !== original.url
+          || JSON.stringify(album.sourceAliases ?? []) !== JSON.stringify(original.sourceAliases ?? []);
+      })) return { ok: false, code: "invalid_settings" };
+    }
     const result = await validate(current.settings, candidate, changedKeys);
     if (!result.ok) return result;
     const updated = await compareAndSetSettings(

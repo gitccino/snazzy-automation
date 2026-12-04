@@ -15,6 +15,7 @@ it("rejects cross-origin, non-JSON, oversized and mismatched writes before RPC",
       testConnection: vi.fn(),
       saveNextProductNumber: vi.fn(),
       exportConfiguration: vi.fn(),
+      inspectICloudAlbum: vi.fn(), editICloudAlbum: vi.fn(), switchICloudAlbum: vi.fn(), saveICloudCutoff: vi.fn(),
     },
   };
   const body = JSON.stringify({
@@ -63,6 +64,7 @@ it("validates counter writes before RPC and returns allocation conflicts as 409"
   const saveNextProductNumber = vi.fn(async () => ({ ok: false as const, code: "sequence_conflict" as const }));
   const env = { SETTINGS_ORIGIN: "https://settings.example", SETTINGS_SERVICE: {
     get: vi.fn(), saveSection: vi.fn(), testConnection: vi.fn(), exportConfiguration: vi.fn(), saveNextProductNumber,
+    inspectICloudAlbum: vi.fn(), editICloudAlbum: vi.fn(), switchICloudAlbum: vi.fn(), saveICloudCutoff: vi.fn(),
   } };
   const payload = { expectedRevision: 1, expectedNextValue: 100, nextValue: 200 };
   const request = (origin: string, body: unknown) => new Request("https://settings.example/api/settings/next-product-number", {
@@ -74,4 +76,22 @@ it("validates counter writes before RPC and returns allocation conflicts as 409"
   expect(saveNextProductNumber).not.toHaveBeenCalled();
   expect((await api(request(env.SETTINGS_ORIGIN, payload), env)).status).toBe(409);
   expect(saveNextProductNumber).toHaveBeenCalledWith(payload);
+});
+
+it("protects the album switch action and dispatches only a validated same-origin payload", async () => {
+  const switchICloudAlbum = vi.fn(async () => ({ ok: true as const, value: sampleView() }));
+  const env = { SETTINGS_ORIGIN: "https://settings.example", SETTINGS_SERVICE: {
+    get: vi.fn(), saveSection: vi.fn(), testConnection: vi.fn(), saveNextProductNumber: vi.fn(), exportConfiguration: vi.fn(),
+    inspectICloudAlbum: vi.fn(), editICloudAlbum: vi.fn(), switchICloudAlbum, saveICloudCutoff: vi.fn(),
+  } };
+  const payload = { expectedRevision: 1, outgoing: { name: "Old", startDate: null, endDate: null },
+    incoming: { name: "New", shareUrl: "https://www.icloud.com/sharedalbum/#example", startDate: null, endDate: null }, captureAfterUtc: null };
+  const request = (origin: string, body: unknown) => new Request("https://settings.example/api/settings/icloud-albums/switch", {
+    method: "POST", headers: { Origin: origin, "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  expect((await api(request("https://evil.example", payload), env)).status).toBe(403);
+  expect((await api(request(env.SETTINGS_ORIGIN, { ...payload, force: true }), env)).status).toBe(400);
+  expect(switchICloudAlbum).not.toHaveBeenCalled();
+  expect((await api(request(env.SETTINGS_ORIGIN, payload), env)).status).toBe(200);
+  expect(switchICloudAlbum).toHaveBeenCalledExactlyOnceWith(payload);
 });

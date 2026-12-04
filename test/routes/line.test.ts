@@ -252,7 +252,16 @@ it('records eligible ingress before handoff and recovers a partially failed mixe
   const get = vi.fn(async (id:string) => { if (!created.has(id)) throw new Error('missing'); return {status:async()=>({status:'running'})}; });
   const env = {...testEnv(),...createTestEnv(),DB:db,LINE_CHANNEL_SECRET:'secret',LINE_COMMAND_WORKFLOW:{createBatch,get}} as unknown as import('../../src/env').Env;
   expect((await handleLineRoute(request(),env,immediateContext)).status).toBe(503);
+  env.ICLOUD_SHARED_ALBUM_TOKEN = 'ROTATED-TOKEN';
   expect((await handleLineRoute(request(),env,immediateContext)).status).toBe(200);
+  const uploadContexts = createBatch.mock.calls.flatMap(([batch]) => batch)
+    .filter(item => item.params.event.webhookEventId === ids[1])
+    .map(item => item.params.context.importSource);
+  expect(uploadContexts).toEqual(Array(2).fill({
+    sourceAlbumId: 'eaf00f6811d7e301eff601ca3dc1e8c72202e63e7ebc28df6270d639cb491058',
+    cutoff: null,
+  }));
+  expect(JSON.stringify(uploadContexts)).not.toContain('TEST-TOKEN-ABC123');
   expect(created.size).toBe(3);
   const rows = await db.prepare('SELECT * FROM line_command_ingress WHERE event_id IN (?,?)').bind(ids[0], ids[1]).all();
   expect(rows.results).toHaveLength(2);
@@ -267,4 +276,32 @@ it('returns 503 without starting eligible work when ingress storage fails', asyn
   const response = await handleLineRoute(new Request('https://worker/line/webhook',{method:'POST',headers:{'x-line-signature':await sign(body,'secret')},body}),env,immediateContext);
   expect(response.status).toBe(503);
   expect(createBatch).not.toHaveBeenCalled();
+});
+
+it("admits a new upload only after capturing its source and keeps pre-migration ingress readable", async () => {
+  const { createTestEnv } = await import("../helpers/env");
+  const { lineCommandWorkflowId } = await import("../../src/line/mutation-recovery");
+  const db = testEnv().DB;
+  const eventId = crypto.randomUUID();
+  const groupId = "CtestGroup";
+  const body = new TextEncoder().encode(JSON.stringify({ events: [{
+    type: "message", webhookEventId: eventId, replyToken: "r", source: { type: "group", groupId, userId: "U1" },
+    message: { type: "text", id: "m", text: "/upload" },
+  }] }));
+  const signature = await sign(body, "secret");
+  const request = () => new Request("https://worker/line/webhook", {
+    method: "POST", headers: { "x-line-signature": signature }, body,
+  });
+  const createBatch = vi.fn(async (_batch: any[]) => []);
+  const env = { ...testEnv(), ...createTestEnv(), DB: db, LINE_CHANNEL_SECRET: "secret",
+    ICLOUD_SHARED_ALBUM_TOKEN: "", LINE_COMMAND_WORKFLOW: { createBatch } } as unknown as import("../../src/env").Env;
+  expect((await handleLineRoute(request(), env, immediateContext)).status).toBe(503);
+  expect(createBatch).not.toHaveBeenCalled();
+  const statement = "SELECT import_source_json FROM line_command_ingress WHERE event_id=?";
+  expect(await db.prepare(statement).bind(eventId).first()).toBeNull();
+  await db.prepare("INSERT INTO line_command_ingress(event_id,group_id,operation,workflow_id,received_at) VALUES (?,?,?,?,?)")
+    .bind(eventId, groupId, JSON.stringify({ type: "upload" }), await lineCommandWorkflowId(eventId), "2026-11-26T00:00:00Z").run();
+  expect((await handleLineRoute(request(), env, immediateContext)).status).toBe(200);
+  expect(createBatch.mock.calls[0]?.[0][0].params).toMatchObject({ receivedAt: "2026-11-26T00:00:00Z" });
+  expect(createBatch.mock.calls[0]?.[0][0].params.context.importSource).toBeUndefined();
 });

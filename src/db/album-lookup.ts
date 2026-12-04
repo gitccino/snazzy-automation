@@ -14,8 +14,7 @@ export async function lookupProductAlbum(
         AND CASE WHEN json_valid(r.settings_context_json) THEN
           json_extract(r.settings_context_json,'$.settings.config.airtableBaseId') END = ?
         AND CASE WHEN json_valid(r.settings_context_json) THEN
-          json_extract(r.settings_context_json,'$.settings.config.airtableProductsTableId') END = ?
-      LIMIT 3`).bind(product.productId,product.recordId,target.baseId,target.tableId).all<{source_album_id:string}>();
+          json_extract(r.settings_context_json,'$.settings.config.airtableProductsTableId') END = ?`).bind(product.productId,product.recordId,target.baseId,target.tableId).all<{source_album_id:string}>();
     return resolveAlbum(registry,rows.results.length ? rows.results.map(r=>r.source_album_id) : null,product.uploadDate);
   } catch {
     // Optional enrichment must never suppress inventory or guess after a failed read.

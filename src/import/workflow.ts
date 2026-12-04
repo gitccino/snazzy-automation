@@ -12,6 +12,7 @@ import { createAuditLog } from "../db/audit";
 import { createImportRepository, readImportVerificationEvidence, readImportVerificationCandidates, completeImportVerification, completeEmptyImportVerification, readImportVerificationGroupingCandidate } from "../db/import-repository";
 import { createSequenceRepository } from "../db/sequence-repository";
 import type { Env } from "../env";
+import { originalImportSource, resolvePinnedICloudSource } from "../settings/icloud-source";
 import { createICloudClient } from "../icloud/client";
 import { isRetryable, OperationalError, workflowFailureCode, workflowFailureMessage } from "../shared/errors";
 import { newCorrelationId } from "../shared/ids";
@@ -265,11 +266,16 @@ export class ImportWorkflow extends WorkflowEntrypoint<
     const ids = { next: () => newCorrelationId() };
     const fetcher = fetch.bind(globalThis);
     const repo = createImportRepository(this.env.DB, ids, clock);
+    const originalSource = originalImportSource(config, payload.sourceAlbumId, context.importSource);
+    let imageSource: ReturnType<typeof createICloudClient> | undefined;
+    const getImageSource = async () => imageSource ??= createICloudClient(
+      await resolvePinnedICloudSource(this.env, originalSource), fetcher,
+    );
     const deps: ProcessGroupDeps = {
-      imageSource: createICloudClient(
-        this.env.ICLOUD_SHARED_ALBUM_TOKEN,
-        fetcher,
-      ),
+      imageSource: {
+        getSnapshot: async () => (await getImageSource()).getSnapshot(),
+        download: async photo => (await getImageSource()).download(photo),
+      },
       marker: createMarkerDetector(this.env.IMAGES),
       repo,
       assets: createAssetStore(
@@ -284,7 +290,8 @@ export class ImportWorkflow extends WorkflowEntrypoint<
       clock,
       ids,
       sourceAlbumId: payload.sourceAlbumId,
-      firstImportCutoffDate: config.firstImportCutoffDate,
+      firstImportCutoffDate: originalSource.cutoff?.instant ?? null,
+      captureCutoffMode: originalSource.cutoff?.mode,
       sequences: createSequenceRepository(this.env.DB),
       audit: createAuditLog(this.env.DB, ids, clock),
       airtable: createAirtableProductsClient({

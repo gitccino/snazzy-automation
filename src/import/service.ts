@@ -1,3 +1,5 @@
+import { isCaptureEligible } from "./capture-cutoff";
+import type { CaptureCutoff } from "../settings/schema";
 import type { Clock, IdGenerator } from "../env";
 import type { ImportRepository, PhotoAssetRow } from "../db/import-repository";
 import type { SequenceRepository } from "../db/sequence-repository";
@@ -25,6 +27,7 @@ export interface ImportServiceDeps {
   ids: IdGenerator;
   sourceAlbumId: string;
   firstImportCutoffDate: string | null;
+  captureCutoffMode?: NonNullable<CaptureCutoff>["mode"];
 }
 
 export interface PersistedGroup {
@@ -154,14 +157,11 @@ export async function downloadAndGroupSnapshot(
 
   const savedCheckpoint = await deps.repo.getCheckpoint(deps.sourceAlbumId);
   const firstImportCutoffDate = deps.firstImportCutoffDate;
-  const eligiblePhotos =
-    firstImportCutoffDate === null
-      ? snapshot.photos
-      : snapshot.photos.filter(
-          (photo) =>
-            photo.captureAt !== null &&
-            photo.captureAt >= firstImportCutoffDate,
-        );
+  const captureCutoffMode = deps.captureCutoffMode;
+  const cutoff = firstImportCutoffDate === null
+    ? null
+    : { instant: firstImportCutoffDate, mode: captureCutoffMode ?? "legacy-inclusive" as const };
+  const eligiblePhotos = snapshot.photos.filter(photo => isCaptureEligible(photo.captureAt, cutoff));
 
   const countedBefore = new Set(await deps.repo.countedIgnoreMarkerIds(deps.sourceAlbumId, importRunId));
   const countedIgnoreMarkerIds: string[] = [];
@@ -306,7 +306,7 @@ export async function downloadAndGroupSnapshot(
   );
 
   if (evidence.length > 0) {
-    const saved = await deps.repo.recordGroupingEvidence(importRunId, evidence, { version: 1, savedCheckpoint, firstImportCutoffDate, orphanRange, checkpointPosition, ignoredGroupCount, countedIgnoreMarkerIds });
+    const saved = await deps.repo.recordGroupingEvidence(importRunId, evidence, { version: 1, savedCheckpoint, firstImportCutoffDate, ...(captureCutoffMode === "exclusive" ? { captureCutoffMode } : {}), orphanRange, checkpointPosition, ignoredGroupCount, countedIgnoreMarkerIds });
     return { pendingGroups, orphanRange: saved.orphanRange, checkpointPosition: saved.checkpointPosition, ignoredGroupCount: saved.ignoredGroupCount, heldGroups };
   }
   return { pendingGroups, orphanRange, checkpointPosition, ignoredGroupCount, heldGroups };

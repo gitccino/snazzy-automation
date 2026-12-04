@@ -121,6 +121,7 @@ export function createICloudClient(input: string, fetcher: Fetcher): ImageSource
       WebstreamResponseSchema,
       "icloud_invalid_webstream_response",
     );
+    if (!webstream.photos.length) return { sourceAlbumId, fetchedAt: new Date().toISOString(), photos: [] };
     const positions = captureOrder(webstream.photos);
     const photoGuids = webstream.photos.map((photo) => photo.photoGuid);
 

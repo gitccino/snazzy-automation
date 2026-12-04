@@ -2195,6 +2195,20 @@ describe("ignore marker storage and minimum photos", () => {
     expect(JSON.parse(row!.grouping_evidence_json)).toEqual({ ...expected, version: 1, savedCheckpoint: null, firstImportCutoffDate: null, countedIgnoreMarkerIds: expected.ignoredGroupCount ? ["ignore"] : [] });
   });
 
+  it("filters an exclusive cutoff by instant and persists its mode", async () => {
+    const times = ["2026-11-26T06:59:59.999Z", "2026-11-26T07:00:00Z",
+      "2026-11-26T14:00:00+07:00", null, "invalid", "2026-11-26T07:00:00.001Z"];
+    const { deps, runId, snapshot } = await setup(times.map((_, index) => `cutoff-${index}`));
+    snapshot.photos.forEach((photo, index) => { photo.captureAt = times[index]!; });
+    deps.firstImportCutoffDate = "2026-11-26T07:00:00.000Z";
+    deps.captureCutoffMode = "exclusive";
+    const download = vi.spyOn(deps.imageSource, "download");
+    await downloadAndGroupSnapshot(deps, runId);
+    expect(download.mock.calls.map(([photo]) => photo.applePhotoId)).toEqual(["cutoff-5"]);
+    const saved = await testEnv().DB.prepare("SELECT grouping_evidence_json FROM import_runs WHERE id=?").bind(runId).first<string>("grouping_evidence_json");
+    expect(JSON.parse(saved!)).toMatchObject({ captureCutoffMode: "exclusive" });
+  });
+
   it("records original inputs and full scan when cutoff filters photos, and keeps them on replay", async () => {
     const { deps, runId, snapshot } = await setup(["extra", "extra2"]);
     await testEnv().DB.prepare("INSERT INTO import_checkpoints (source_album_id, last_position, updated_at) VALUES (?, 1, ?)").bind(deps.sourceAlbumId, "now").run();

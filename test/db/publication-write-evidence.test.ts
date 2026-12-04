@@ -8,7 +8,7 @@ const evidence = (id: string) => db.prepare("SELECT generation, notification_cyc
 
 it("tracks only guarded new LINE admissions, preserving unknown legacy creates and replays", async () => {
   const id = crypto.randomUUID(), create = crypto.randomUUID(), restart = crypto.randomUUID(), regen = crypto.randomUUID();
-  for (const event of [create, restart]) await db.prepare("INSERT INTO line_command_ingress VALUES (?, ?, ?, ?, ?)").bind(event, "group", '{"type":"docs"}', "command", "now").run();
+  for (const event of [create, restart]) await db.prepare("INSERT INTO line_command_ingress(event_id, group_id, operation, workflow_id, received_at) VALUES (?, ?, ?, ?, ?)").bind(event, "group", '{"type":"docs"}', "command", "now").run();
   await acquireOrResumeJob(db, clock, id, "owner");
   await bindInitialPublicationCreate(db, create, "group", undefined, id, 1, 1);
   await bindInitialPublicationCreate(db, create, "group", undefined, id, 1, 1);
@@ -41,7 +41,7 @@ it("rolls back admission and binding when evidence conflicts", async () => {
 
 it("fences competing restart admissions to one evidence row", async () => {
   const id = crypto.randomUUID(), events = [crypto.randomUUID(), crypto.randomUUID()];
-  for (const event of events) await db.prepare("INSERT INTO line_command_ingress VALUES (?, ?, ?, ?, ?)").bind(event, "group", '{"type":"docs"}', "command", "now").run();
+  for (const event of events) await db.prepare("INSERT INTO line_command_ingress(event_id, group_id, operation, workflow_id, received_at) VALUES (?, ?, ?, ?, ?)").bind(event, "group", '{"type":"docs"}', "command", "now").run();
   await acquireOrResumeJob(db, clock, id, "owner");
   await setJobState(db, clock, id, "failed");
   const results = await Promise.all(events.map(event => reopenFailedJobForRestart(db, clock, id, "owner", 1, undefined, 1, { id: event, groupId: "group", action: "restart" })));

@@ -202,7 +202,7 @@ it('holds attempt advancement until the current verifier completes', async () =>
   if (claim.status !== 'claimed') throw new Error('expected claim');
   expect(await reopenFailedJobForRestart(db,clock,runId,'workflow')).toBe(false);
   const eventId = crypto.randomUUID();
-  await db.prepare("INSERT INTO line_command_ingress VALUES (?, 'owner', '{\"type\":\"docs\"}', 'command', 'now')").bind(eventId).run();
+  await db.prepare("INSERT INTO line_command_ingress(event_id, group_id, operation, workflow_id, received_at) VALUES (?, 'owner', '{\"type\":\"docs\"}', 'command', 'now')").bind(eventId).run();
   expect(await reopenFailedJobForRestart(db,clock,runId,'workflow',1,undefined,1,{id:eventId,groupId:'owner',action:'restart'})).toBe(false);
   expect(await db.prepare('SELECT event_id FROM publication_regeneration_events WHERE event_id=?').bind(eventId).first()).toBeNull();
   await db.prepare("UPDATE publication_jobs SET state='generating' WHERE publication_run_id=?").bind(runId).run();

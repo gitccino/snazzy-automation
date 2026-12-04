@@ -48,3 +48,18 @@ it('accepts the newer Apple shared-album URL and rejects lookalike or modified d
   expect(albumRegistrySchema.safeParse([{...a,url}]).success).toBe(false);
  }
 });
+
+it("resolves a rekeyed album through current and historical source IDs without duplicating date matches", () => {
+  const canonical = { ...a, sourceAlbumId: "verified-id", sourceAliases: ["32"] };
+  expect(albumRegistrySchema.safeParse([canonical, b]).success).toBe(true);
+  expect(resolveAlbum([canonical, b], ["32"], null)).toMatchObject({ basis: "source", albums: [canonical] });
+  expect(resolveAlbum([canonical, b], ["32", "verified-id"], null)).toMatchObject({ basis: "source", albums: [canonical] });
+  expect(resolveAlbum([canonical, b], ["32", "33"], null)).toEqual({ status: "unknown" });
+  expect(resolveAlbum([canonical, b], ["32", "missing"], null)).toEqual({ status: "unknown" });
+  expect(resolveAlbum([canonical, b], null, "2026-02-01")).toMatchObject({ basis: "date", albums: [canonical] });
+  expect(albumRegistrySchema.safeParse([{ ...canonical, sourceAliases: [] }, b]).success).toBe(true);
+  for (const sourceAliases of [["32", "32"], ["verified-id"], ["33"]]) {
+    expect(albumRegistrySchema.safeParse([{ ...canonical, sourceAliases }, b]).success).toBe(false);
+  }
+  expect(albumRegistrySchema.safeParse([canonical, { ...b, sourceAliases: ["32"] }]).success).toBe(false);
+});

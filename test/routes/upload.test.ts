@@ -26,7 +26,7 @@ describe("handleUploadTrigger", () => {
     const { env, create } = triggerEnv();
     await createSequenceRepository(env.DB).bootstrap("product_id", 1);
     await env.DB.exec(
-      "CREATE TRIGGER fail_import_context BEFORE UPDATE OF settings_context_json ON import_runs BEGIN SELECT RAISE(FAIL, 'context unavailable'); END",
+      "CREATE TRIGGER fail_import_context BEFORE INSERT ON import_runs WHEN NEW.settings_context_json IS NOT NULL BEGIN SELECT RAISE(FAIL, 'context unavailable'); END",
     );
     try {
       await handleUploadTrigger(env, "admin");
@@ -105,6 +105,28 @@ describe("handleUploadTrigger", () => {
     expect(JSON.stringify([body, create.mock.calls])).not.toContain(
       "test-admin-route-token",
     );
+  });
+  it("starts a queued upload with the album and cutoff it captured", async () => {
+    const { env, create } = triggerEnv();
+    await createSequenceRepository(env.DB).bootstrap("product_id", 1);
+    const { captureOperationContext } = await import("../../src/settings/runtime");
+    const { deriveSourceAlbumId } = await import("../../src/icloud/client");
+    const context = await captureOperationContext(env, null);
+    const link = "https://www.icloud.com/sharedalbum/#managed-test";
+    const sourceAlbumId = await deriveSourceAlbumId(link);
+    const cutoff = { instant: "2026-11-26T07:00:00.000Z", mode: "exclusive" as const };
+    Object.assign(context.settings.config, {
+      activeICloudSourceId: sourceAlbumId,
+      icloudAlbums: [{ sourceAlbumId, url: link, name: "Managed", startDate: null, endDate: null }],
+      icloudImportCutoffs: { [sourceAlbumId]: cutoff },
+    });
+    const response = await handleUploadTrigger(env, "admin", undefined, context);
+    expect(response.status).toBe(202);
+    const { importRunId } = await response.json<{ importRunId: string }>();
+    expect(create.mock.calls[0]?.[0].params).toMatchObject({ sourceAlbumId, context: { importSource: { sourceAlbumId, link, cutoff } } });
+    const { readImportContext } = await import("../../src/db/execution-context-repository");
+    expect((await readImportContext(env.DB, importRunId))?.importSource).toEqual({ sourceAlbumId, link, cutoff });
+    await env.DB.prepare("DELETE FROM import_runs WHERE id = ?").bind(importRunId).run();
   });
   it.each(["found", "missing", "unavailable", "unknown"] as const)(
     "reconciles a running claim when workflow is %s", async (state) => {
@@ -345,7 +367,7 @@ describe("handleUploadTrigger", () => {
         expect(await response.json()).toEqual({
           status: "import_trigger_failed",
         });
-        expect(create).not.toHaveBeenCalled();
+        expect(create).toHaveBeenCalledTimes(operation === "UPDATE" ? 1 : 0);
       } finally {
         await env.DB.exec("DROP TRIGGER task15_fail_write");
       }

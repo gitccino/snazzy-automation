@@ -1,3 +1,4 @@
+import { isAlbumDate } from "../../../src/line/album-lookup";
 import type {
   SettingsSection,
   StoredSettings,
@@ -135,19 +136,16 @@ export const fields: Field[] = [
 ];
 export function toBangkok(value: string | null): string {
   return value
-    ? new Date(Date.parse(value) + 7 * 3600000).toISOString().slice(0, 16)
+    ? new Date(Date.parse(value) + 7 * 3600000).toISOString().slice(0, -1)
     : "";
 }
 export function fromBangkok(value: string): string | null {
   if (!value) return null;
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value))
+  const [day, time] = value.split("T");
+  if (!day || !time || !isAlbumDate(day) || !/^([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,3})?)?$/.test(time))
     throw new Error("Enter a valid Bangkok date and time.");
   const date = new Date(value + "+07:00");
-  if (
-    !Number.isFinite(date.getTime()) ||
-    toBangkok(date.toISOString()) !== value
-  )
-    throw new Error("Enter a valid calendar date.");
+  if (!Number.isFinite(date.getTime())) throw new Error("Enter a valid Bangkok date and time.");
   return date.toISOString();
 }
 

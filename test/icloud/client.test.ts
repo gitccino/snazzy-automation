@@ -67,12 +67,11 @@ describe("createICloudClient.getSnapshot", () => {
     ]);
   });
 
-  it.each([false, true])("preserves empty listings without fetching the listing twice with redirect=%s", async (redirect) => {
+  it.each([false, true])("skips asset lookup for empty listings with redirect=%s", async (redirect) => {
     const host = redirect ? "p07-sharedstreams.icloud.com" : "p01-sharedstreams.icloud.com";
     const { fetcher, calls } = createScriptedFetcher([
       ...(redirect ? [{ status: 330, headers: { "x-apple-mme-host": host } }] : []),
       { status: 200, body: JSON.stringify({ photos: [] }) },
-      { status: 200, body: JSON.stringify({ items: {} }) },
     ]);
 
     const snapshot = await createICloudClient("TOKEN-XYZ", fetcher).getSnapshot();
@@ -81,9 +80,7 @@ describe("createICloudClient.getSnapshot", () => {
     expect(calls.map(({ input }) => input)).toEqual([
       "https://p01-sharedstreams.icloud.com/TOKEN-XYZ/sharedstreams/webstream",
       ...(redirect ? [`https://${host}/TOKEN-XYZ/sharedstreams/webstream`] : []),
-      `https://${host}/TOKEN-XYZ/sharedstreams/webasseturls`,
     ]);
-    expect(calls.at(-1)?.init?.body).toBe(JSON.stringify({ photoGuids: [] }));
   });
 
   it.each(["classifier", "initial-redirect", "resolved-redirect"] as const)("preserves the canonical listing fallback after %s", async (recovery) => {

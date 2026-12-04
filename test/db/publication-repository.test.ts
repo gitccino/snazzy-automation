@@ -27,7 +27,7 @@ describe("publication-repository", () => {
   });
 
   it("binds a trusted create once and rejects changed ingress or target", async () => {
-    await env.DB.prepare("INSERT INTO line_command_ingress VALUES (?, ?, ?, ?, ?)").bind("create-event", "group-a", JSON.stringify({type: "docs", publicationDate: "2026-09-01"}), "ingress", "now").run();
+    await env.DB.prepare("INSERT INTO line_command_ingress(event_id, group_id, operation, workflow_id, received_at) VALUES (?, ?, ?, ?, ?)").bind("create-event", "group-a", JSON.stringify({type: "docs", publicationDate: "2026-09-01"}), "ingress", "now").run();
     await acquireOrResumeJob(env.DB, clock, "original", "workflow-original");
     const bind = (group: string, run: string, generation = 1, cycle = 1) => bindInitialPublicationCreate(env.DB, "create-event", group, "2026-09-01", run, generation, cycle);
     expect(await bind("group-b", "original")).toBeNull();

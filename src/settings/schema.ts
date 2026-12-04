@@ -1,13 +1,29 @@
 import { productFieldMapSchema, type ProductFieldMap } from '../shared/product-field-map';
 import { z } from "zod";
-import { albumRegistrySchema, type Album } from "../line/album-lookup";
+import { albumRegistrySchema, isAlbumDate, sharedAlbumUrlSchema, type Album } from "../line/album-lookup";
 
 const id = z.string().trim().min(1);
 export const claudeModelSchema = z.string().trim().min(1).max(200).regex(/^claude-[A-Za-z0-9._-]+$/);
 const retry = z.union([z.literal(0), z.literal(5)]);
+export const sourceAlbumIdSchema = z.string().trim().min(1).max(200);
+export const captureCutoffSchema = z.strictObject({
+  instant: z.iso.datetime(),
+  mode: z.enum(["legacy-inclusive", "exclusive"]),
+}).nullable();
+export type CaptureCutoff = z.infer<typeof captureCutoffSchema>;
+export const iCloudImportCutoffsSchema = z.record(sourceAlbumIdSchema, captureCutoffSchema);
+export const importSourceSchema = z.strictObject({
+  sourceAlbumId: sourceAlbumIdSchema,
+  cutoff: captureCutoffSchema,
+  link: sharedAlbumUrlSchema.optional(),
+});
+export type ImportSource = z.infer<typeof importSourceSchema>;
+
 const fields = {
   AIRTABLE_PRODUCT_FIELD_MAP: productFieldMapSchema.optional(),
   ICLOUD_ALBUMS: albumRegistrySchema.default([]),
+  ICLOUD_ACTIVE_SOURCE_ID: sourceAlbumIdSchema.optional(),
+  ICLOUD_IMPORT_CUTOFFS: iCloudImportCutoffsSchema.optional(),
   AIRTABLE_MESSENGER_DELIVERIES_TABLE_ID: z.string().trim().regex(/^tbl[A-Za-z0-9]+$/).nullable().default(null),
   MESSENGER_COMPLETION_USER_IDS: z.array(z.string().trim().regex(/^U[0-9a-f]{32}$/)).refine(ids => new Set(ids).size === ids.length).default([]),
   AIRTABLE_BASE_ID: id,
@@ -101,6 +117,8 @@ export type SettingsRecord = {
 export type RuntimeSettings = {
   airtableProductFieldMap?: ProductFieldMap;
   icloudAlbums?: Album[];
+  activeICloudSourceId?: string;
+  icloudImportCutoffs?: Record<string, CaptureCutoff>;
   airtableMessengerDeliveriesTableId: string | null;
   messengerCompletionUserIds: string[];
   timeZone: "Asia/Bangkok";
@@ -134,8 +152,10 @@ export type SettingsSnapshot = {
 export type OperationContext = {
   settings: SettingsSnapshot;
   replyGroupId: string | null;
+  importSource?: ImportSource;
 };
 export type SettingsView = {
+  activeICloudSourceId: string | null;
   nextProductNumber: number | null;
   record: SettingsRecord;
   deployment: {
@@ -147,6 +167,7 @@ export type SettingsView = {
 };
 export type SettingsErrorCode =
   | "invalid_settings"
+  | "album_history_unverified"
   | "sequence_conflict"
   | "revision_conflict"
   | "confirmation_required"
@@ -207,3 +228,34 @@ export const nextProductNumberRequest = z.strictObject({
   expectedNextValue: z.number().int().positive().max(Number.MAX_SAFE_INTEGER - 1),
   nextValue: z.number().int().positive().max(Number.MAX_SAFE_INTEGER - 1),
 });
+
+const albumDate = z.string().refine(isAlbumDate).nullable();
+const albumMetadata = {
+  name: z.string().trim().min(1).max(100),
+  startDate: albumDate,
+  endDate: albumDate,
+};
+const orderedRange = (value: { startDate: string | null; endDate: string | null }) =>
+  (value.startDate === null && value.endDate === null)
+  || (value.startDate !== null && value.endDate !== null && value.startDate <= value.endDate);
+const expectedRevision = z.number().int().positive();
+const captureAfterUtc = z.iso.datetime().nullable();
+
+export const iCloudAlbumRequests = {
+  inspect: z.strictObject({ shareUrl: sharedAlbumUrlSchema }),
+  edit: z.strictObject({ expectedRevision, sourceAlbumId: sourceAlbumIdSchema, ...albumMetadata }).refine(orderedRange),
+  switch: z.strictObject({
+    expectedRevision,
+    outgoing: z.strictObject(albumMetadata).refine(orderedRange),
+    incoming: z.strictObject({ ...albumMetadata, shareUrl: sharedAlbumUrlSchema }).refine(orderedRange),
+    captureAfterUtc,
+  }),
+  cutoff: z.strictObject({ expectedRevision, sourceAlbumId: sourceAlbumIdSchema, captureAfterUtc }),
+};
+export type ICloudAlbumAction = keyof typeof iCloudAlbumRequests;
+export type ICloudAlbumInspection = {
+  sourceAlbumId: string;
+  isEmpty: boolean;
+  mapping: Album | null;
+  savedImport: { cutoff: CaptureCutoff; checkpoint: number | null } | null;
+};

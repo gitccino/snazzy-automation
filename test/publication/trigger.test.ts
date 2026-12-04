@@ -796,7 +796,7 @@ it('replays the bound regeneration without selecting a replacement Ready run', a
   await setJobState(h.env.DB, clock, 'rec-run-1', 'succeeded');
   const { captureOperationContext } = await import('../../src/settings/runtime');
   const context = await captureOperationContext(h.env, 'group-1');
-  await h.env.DB.prepare('INSERT INTO line_command_ingress VALUES (?, ?, ?, ?, ?)').bind('event-1', 'group-1', JSON.stringify({type:'docs'}), 'command-1', clock.now().toISOString()).run();
+  await h.env.DB.prepare('INSERT INTO line_command_ingress(event_id, group_id, operation, workflow_id, received_at) VALUES (?, ?, ?, ?, ?)').bind('event-1', 'group-1', JSON.stringify({type:'docs'}), 'command-1', clock.now().toISOString()).run();
   h.get.mockImplementation(async (id: string) => {
     if (id.endsWith('-v2')) throw new Error('instance.not_found');
     return {status:h.status, restart:h.restart, resume:h.resume};
@@ -814,7 +814,7 @@ it('holds an interrupted bound handoff and rejects mismatched origin', async () 
   const h = makeTriggerEnv('running');
   await h.env.DB.exec('DELETE FROM publication_regeneration_events');
   await h.env.DB.exec('DELETE FROM line_command_ingress');
-  await h.env.DB.prepare('INSERT INTO line_command_ingress VALUES (?, ?, ?, ?, ?)').bind('event-hold', 'group-1', JSON.stringify({type:'docs'}), 'command-1', clock.now().toISOString()).run();
+  await h.env.DB.prepare('INSERT INTO line_command_ingress(event_id, group_id, operation, workflow_id, received_at) VALUES (?, ?, ?, ?, ?)').bind('event-hold', 'group-1', JSON.stringify({type:'docs'}), 'command-1', clock.now().toISOString()).run();
   await h.env.DB.prepare("INSERT INTO publication_regeneration_events (event_id, publication_run_id, generation, notification_cycle, workflow_id, action, job_json) VALUES (?, ?, ?, ?, ?, ?, ?)").bind('event-hold','original',2,1,'original-v2','regenerate','{}').run();
   const { captureOperationContext } = await import('../../src/settings/runtime');
   const context = await captureOperationContext(h.env, 'group-1');
@@ -835,7 +835,7 @@ it('binds an initial LINE create before creation and replays the original run', 
   await h.env.DB.exec('DELETE FROM publication_regeneration_events');
   await h.env.DB.exec('DELETE FROM line_command_ingress');
   await h.env.DB.exec('DELETE FROM publication_jobs');
-  await h.env.DB.prepare('INSERT INTO line_command_ingress VALUES (?, ?, ?, ?, ?)').bind('initial-event', 'group-1', JSON.stringify({type:'docs'}), 'command-1', clock.now().toISOString()).run();
+  await h.env.DB.prepare('INSERT INTO line_command_ingress(event_id, group_id, operation, workflow_id, received_at) VALUES (?, ?, ?, ?, ?)').bind('initial-event', 'group-1', JSON.stringify({type:'docs'}), 'command-1', clock.now().toISOString()).run();
   const { captureOperationContext } = await import('../../src/settings/runtime');
   const context = await captureOperationContext(h.env, 'group-1');
   h.get.mockRejectedValueOnce(new Error('instance.not_found'));
@@ -853,7 +853,7 @@ it('holds an ambiguous initial create and distinguishes unavailable lookup from 
   await h.env.DB.exec('DELETE FROM publication_regeneration_events');
   await h.env.DB.exec('DELETE FROM line_command_ingress');
   await h.env.DB.exec('DELETE FROM publication_jobs');
-  await h.env.DB.prepare('INSERT INTO line_command_ingress VALUES (?, ?, ?, ?, ?)').bind('ambiguous-event', 'group-1', JSON.stringify({type:'docs'}), 'command-1', clock.now().toISOString()).run();
+  await h.env.DB.prepare('INSERT INTO line_command_ingress(event_id, group_id, operation, workflow_id, received_at) VALUES (?, ?, ?, ?, ?)').bind('ambiguous-event', 'group-1', JSON.stringify({type:'docs'}), 'command-1', clock.now().toISOString()).run();
   const { captureOperationContext } = await import('../../src/settings/runtime');
   const context = await captureOperationContext(h.env, 'group-1');
   h.get.mockRejectedValueOnce(new Error('instance.not_found')).mockRejectedValueOnce(new Error('lookup unavailable'));
@@ -874,7 +874,7 @@ it('holds an ambiguous failed-job restart on replay without selecting a new Read
   await h.env.DB.exec('DELETE FROM publication_jobs');
   await acquireOrResumeJob(h.env.DB, clock, 'rec-run-1', 'publication-rec-run-1');
   await setJobState(h.env.DB, clock, 'rec-run-1', 'failed');
-  await h.env.DB.prepare('INSERT INTO line_command_ingress VALUES (?, ?, ?, ?, ?)').bind('restart-event', 'group-1', JSON.stringify({type:'docs'}), 'command-1', clock.now().toISOString()).run();
+  await h.env.DB.prepare('INSERT INTO line_command_ingress(event_id, group_id, operation, workflow_id, received_at) VALUES (?, ?, ?, ?, ?)').bind('restart-event', 'group-1', JSON.stringify({type:'docs'}), 'command-1', clock.now().toISOString()).run();
   const { captureOperationContext } = await import('../../src/settings/runtime');
   const context = await captureOperationContext(h.env, 'group-1');
   h.restart.mockRejectedValueOnce(new Error('restart timeout'));
@@ -893,7 +893,7 @@ it('holds a documented invalid-id creation refusal without retrying the handoff'
   await h.env.DB.exec('DELETE FROM publication_regeneration_events');
   await h.env.DB.exec('DELETE FROM line_command_ingress');
   await h.env.DB.exec('DELETE FROM publication_jobs');
-  await h.env.DB.prepare('INSERT INTO line_command_ingress VALUES (?, ?, ?, ?, ?)').bind('refused-event', 'group-1', JSON.stringify({type:'docs'}), 'command-1', clock.now().toISOString()).run();
+  await h.env.DB.prepare('INSERT INTO line_command_ingress(event_id, group_id, operation, workflow_id, received_at) VALUES (?, ?, ?, ?, ?)').bind('refused-event', 'group-1', JSON.stringify({type:'docs'}), 'command-1', clock.now().toISOString()).run();
   const { captureOperationContext } = await import('../../src/settings/runtime');
   const context = await captureOperationContext(h.env, 'group-1');
   h.get.mockRejectedValue(new Error('instance.not_found'));
@@ -911,7 +911,7 @@ it('binds an invalid ID failure before lookup and replays it without selecting a
   await h.env.DB.exec('DELETE FROM publication_regeneration_events');
   await h.env.DB.exec('DELETE FROM line_command_ingress');
   await h.env.DB.exec('DELETE FROM publication_jobs');
-  await h.env.DB.prepare('INSERT INTO line_command_ingress VALUES (?, ?, ?, ?, ?)').bind('invalid-event', 'group-1', JSON.stringify({type:'docs'}), 'command-1', clock.now().toISOString()).run();
+  await h.env.DB.prepare('INSERT INTO line_command_ingress(event_id, group_id, operation, workflow_id, received_at) VALUES (?, ?, ?, ?, ?)').bind('invalid-event', 'group-1', JSON.stringify({type:'docs'}), 'command-1', clock.now().toISOString()).run();
   const { captureOperationContext } = await import('../../src/settings/runtime');
   const context = await captureOperationContext(h.env, 'group-1');
   const result = {status:'failed_to_start',publicationRunId:'bad:id'};

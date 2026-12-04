@@ -6,7 +6,7 @@ export function isAlbumDate(value: string): boolean {
     && new Date(`${value}T00:00:00Z`).toISOString().slice(0,10) === value;
 }
 const date = z.string().refine(isAlbumDate).nullable();
-const sharedUrl = z.string().max(1000).refine(value => {
+export const sharedAlbumUrlSchema = z.string().max(1000).refine(value => {
   try {
     const u = new URL(value);
     const legacy = u.hostname === 'www.icloud.com' && u.pathname === '/sharedalbum/' && /^#[A-Za-z0-9_-]+$/.test(u.hash);
@@ -15,14 +15,17 @@ const sharedUrl = z.string().max(1000).refine(value => {
       && !u.search && (legacy || current);
   } catch { return false; }
 });
+const albumId = z.string().trim().min(1).max(200);
 const albumSchema = z.strictObject({
-  sourceAlbumId: z.string().trim().min(1).max(200),
+  sourceAlbumId: albumId,
+  sourceAliases: z.array(albumId).max(200).optional(),
   name: z.string().trim().min(1).max(100),
-  url: sharedUrl.nullable(), startDate: date, endDate: date,
+  url: sharedAlbumUrlSchema.nullable(), startDate: date, endDate: date,
 }).refine(a => (a.startDate === null && a.endDate === null)
   || (a.startDate !== null && a.endDate !== null && a.startDate <= a.endDate));
 export const albumRegistrySchema = z.array(albumSchema).max(200).refine(albums => {
-  if (new Set(albums.map(a=>a.sourceAlbumId)).size !== albums.length) return false;
+  const ids = albums.flatMap(album => [album.sourceAlbumId, ...(album.sourceAliases ?? [])]);
+  if (new Set(ids).size !== ids.length) return false;
   // Every increase in inclusive overlap occurs on a start date.
   return albums.every(a => !a.startDate || albums.filter(b => b.startDate && b.endDate && b.startDate <= a.startDate! && b.endDate >= a.startDate!).length <= 2);
 });
@@ -31,8 +34,10 @@ export type AlbumLookup = {status:'found'; basis:'source'|'date'; albums:Album[]
 
 export function resolveAlbum(registry: Album[], sourceAlbumIds: string[] | null, uploadDate: string | null): AlbumLookup {
   if (sourceAlbumIds !== null) {
-    if (sourceAlbumIds.length !== 1) return {status:'unknown'};
-    const album = registry.find(a=>a.sourceAlbumId === sourceAlbumIds[0]);
+    if (sourceAlbumIds.length === 0) return {status:'unknown'};
+    const album = registry.find(candidate =>
+      sourceAlbumIds.every(id => id === candidate.sourceAlbumId || candidate.sourceAliases?.includes(id)),
+    );
     return album ? {status:'found',basis:'source',albums:[album]} : {status:'unknown'};
   }
   if (!uploadDate || !isAlbumDate(uploadDate)) return {status:'unknown'};

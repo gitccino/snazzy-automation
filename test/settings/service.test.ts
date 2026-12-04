@@ -35,9 +35,19 @@ it('persists the model in D1 without resetting it on other document changes', as
 it('saves album mappings under a revision and preserves them on unrelated settings changes',async()=>{
  const db=testEnv().DB;
  await db.prepare('DELETE FROM app_settings').run();
- await initializeSettings(db,initial,'2026-11-22T00:00:00Z');
  const albums=[{sourceAlbumId:'album32',name:'Shared album 32',url:null,startDate:null,endDate:null}];
+ await initializeSettings(db, {...initial, ICLOUD_ALBUMS: [{...albums[0]!, name:'Old display name'}]}, '2026-11-22T00:00:00Z');
  const request={expectedRevision:1,section:'connections',changes:{ICLOUD_ALBUMS:albums}};
+ for (const changed of [
+   [{...albums[0]!, url: 'https://photos.icloud.com/shared/album/different'}],
+   [{...albums[0]!, sourceAliases: ['alias']}],
+   [{...albums[0]!, sourceAlbumId: 'different'}],
+   [],
+   [...albums, {...albums[0]!, sourceAlbumId: 'new'}],
+ ]) {
+   expect(await saveSettingsSection(db, {...request, changes:{ICLOUD_ALBUMS:changed}}, '2026-11-22T00:00:01Z', pass))
+     .toMatchObject({ok:false,code:'invalid_settings'});
+ }
  expect(await saveSettingsSection(db,request,'2026-11-22T00:00:01Z',pass)).toMatchObject({ok:true,value:{revision:2}});
  expect(await saveSettingsSection(db,request,'2026-11-22T00:00:02Z',pass)).toMatchObject({ok:false,code:'revision_conflict'});
  expect(await saveSettingsSection(db,{expectedRevision:2,section:'documents',changes:{PUBLICATION_RETRY_LIMIT:5}},'2026-11-22T00:00:03Z',pass)).toMatchObject({ok:true});

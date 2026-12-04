@@ -11,6 +11,10 @@ import {
 } from "./schema";
 import { saveSettingsSection } from "./service";
 import { validateSettingsConnections } from "./validation";
+import { runICloudAlbumAction } from "./icloud-albums";
+import { resolveICloudSource } from "./icloud-source";
+import { toRuntimeSettings } from "./runtime";
+import type { ICloudAlbumAction } from "./schema";
 
 export async function getSettingsView(
   env: Env,
@@ -23,9 +27,11 @@ export async function getSettingsView(
     const environment = z.string().min(1).parse(env.ENVIRONMENT);
     if (!record) return { ok: false, code: "settings_unavailable" };
     const sequence = await env.DB.prepare("SELECT next_value FROM sequences WHERE name = 'product_id' AND bootstrapped_at IS NOT NULL").first<{ next_value: number }>();
+    const source = await resolveICloudSource(env, toRuntimeSettings(record.settings, publicBaseUrl)).catch(() => null);
     return {
       ok: true,
       value: {
+        activeICloudSourceId: source?.sourceAlbumId ?? null,
         nextProductNumber: sequence?.next_value ?? null,
         record,
         deployment: {
@@ -134,6 +140,28 @@ export class SettingsService extends WorkerEntrypoint<Env> {
     return result.ok
       ? { ok: true, value: { ...view.value, record: result.value } }
       : result;
+  }
+  inspectICloudAlbum(input: unknown) {
+    return runICloudAlbumAction(this.env, "inspect", input, new Date().toISOString());
+  }
+  editICloudAlbum(input: unknown) {
+    return this.saveICloudAlbum("edit", input);
+  }
+  switchICloudAlbum(input: unknown) {
+    return this.saveICloudAlbum("switch", input);
+  }
+  saveICloudCutoff(input: unknown) {
+    return this.saveICloudAlbum("cutoff", input);
+  }
+  private async saveICloudAlbum(action: Exclude<ICloudAlbumAction, "inspect">, input: unknown): Promise<SettingsResult<SettingsView>> {
+    const view = await getSettingsView(this.env);
+    if (!view.ok) return view;
+    const result = await runICloudAlbumAction(this.env, action, input, new Date().toISOString());
+    if (!result.ok) return result;
+    const savedSource = result.value.settings.ICLOUD_ACTIVE_SOURCE_ID;
+    const activeICloudSourceId = savedSource === view.value.record.settings.ICLOUD_ACTIVE_SOURCE_ID
+      ? view.value.activeICloudSourceId : savedSource ?? null;
+    return { ok: true, value: { ...view.value, record: result.value, activeICloudSourceId } };
   }
   testConnection(input: unknown) {
     return testSettingsConnection(this.env, input);

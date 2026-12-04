@@ -162,3 +162,12 @@ it.each(['unchanged', 'membership', 'state', 'competing'])('fences reordered con
   expect(await db.prepare('SELECT status FROM import_runs WHERE id=?').bind(runId).first('status')).toBe(change === 'unchanged' ? 'completed' : 'running');
   expect(await db.prepare('SELECT group_hash FROM product_groups WHERE id=?').bind(group).first('group_hash')).toBe(hash);
 });
+
+it('rejects a legacy run when its original source secret has rotated', async () => {
+  const { resolvePinnedICloudSource } = await import('../../src/settings/icloud-source');
+  const { deriveSourceAlbumId } = await import('../../src/icloud/client');
+  const sourceAlbumId = await deriveSourceAlbumId('OLD-ALBUM');
+  await expect(resolvePinnedICloudSource(
+    { ICLOUD_SHARED_ALBUM_TOKEN: 'NEW-ALBUM' }, { sourceAlbumId, cutoff: null },
+  )).rejects.toMatchObject({ code: 'source_album_identity_mismatch' });
+});

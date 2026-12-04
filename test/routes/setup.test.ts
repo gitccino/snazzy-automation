@@ -19,6 +19,20 @@ it("reports a missing iCloud secret without preventing other setup probes", asyn
   expect(probes.verifyGoogleTemplateAccess).toBeTypeOf("function");
 });
 
+it("checks a readable empty album without asking Apple for asset URLs", async () => {
+  const env = { ...testEnv(), ...createTestEnv() };
+  const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+    if (!String(input).endsWith("/webstream")) throw new Error("unexpected asset request");
+    return Response.json({ photos: [] });
+  });
+  const probes = await createSetupExternalProbes(env, fetcher, { now: () => new Date() });
+  expect(await probes.verifyICloudSnapshotAccess()).toBe(0);
+  const report = await runSetupChecks(await readyEnv(), airtableFetch(), { now: () => new Date() }, {
+    ...happyProbes, verifyICloudSnapshotAccess: async () => 0,
+  });
+  expect(report.checks.find(check => check.name === "icloud_phase_zero")).toMatchObject({ ok: true });
+});
+
 const productsFields = [
   "Product ID",
   "System Group ID",
