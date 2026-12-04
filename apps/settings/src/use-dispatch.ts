@@ -26,6 +26,7 @@ export function useDispatch() {
   const [connected, setConnected] = useState(false);
   const [error, setError] = useState("");
   const control = useRef({ ready: false, refresh: async () => {} });
+  const keepBoardDuringSave = useRef(false);
   useEffect(() => {
     let alive = true;
     let stream: EventSource | null = null;
@@ -46,7 +47,8 @@ export function useDispatch() {
       snapshotRequest?.abort();
       snapshotRequest = new AbortController();
       fetching = true;
-      block();
+      if (keepBoardDuringSave.current && open && current) control.current.ready = false;
+      else block();
       try {
         const response = await fetch("/api/dispatch", {
           cache: "no-store",
@@ -200,20 +202,25 @@ export function useDispatch() {
     if (!control.current.ready) throw new DispatchFailure(503);
     return value;
   };
-  const update = async (id: string, patch: JobPatch) => {
+  const update = async (id: string, patch: JobPatch, keepBoard = false) => {
     if (!control.current.ready) throw new DispatchFailure(503);
-    const response = await fetch(`/api/dispatch/${encodeURIComponent(id)}`, {
-      method: "PATCH",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(patch),
-    });
-    if (!response.ok) {
-      void control.current.refresh();
-      throw new DispatchFailure(response.status);
+    keepBoardDuringSave.current = keepBoard;
+    try {
+      const response = await fetch(`/api/dispatch/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      if (!response.ok) {
+        void control.current.refresh();
+        throw new DispatchFailure(response.status);
+      }
+      success(z.null()).parse(await response.json());
+      await control.current.refresh();
+    } finally {
+      keepBoardDuringSave.current = false;
     }
-    success(z.null()).parse(await response.json());
-    await control.current.refresh();
   };
   return {
     snapshot,

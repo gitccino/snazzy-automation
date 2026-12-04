@@ -127,6 +127,9 @@ type DraggedJob = Pick<DispatchJob, "id" | "version" | "stage"> & {
   scope: string;
 };
 
+type BoardOrder = { scope: string; day: string; ids: Record<string, string[]> };
+type PendingDrop = DraggedJob & { destination: Stage };
+
 type Selection =
   | { kind: "loading"; id: string; scope: string }
   | { kind: "detail"; job: DispatchDetail; scope: string }
@@ -146,6 +149,8 @@ export function DispatchPage() {
   const [notice, setNotice] = useState("");
   const [dragged, setDragged] = useState<DraggedJob | null>(null);
   const [previewColumns, setPreviewColumns] = useState<Record<string, DispatchJob[]> | null>(null);
+  const [boardOrder, setBoardOrder] = useState<BoardOrder | null>(null);
+  const [pendingDrop, setPendingDrop] = useState<PendingDrop | null>(null);
   const request = useRef(0);
   const latestSnapshot = useRef(api.snapshot);
   latestSnapshot.current = api.snapshot;
@@ -189,18 +194,20 @@ export function DispatchPage() {
       setSelection(null);
     }
   };
-  const save = async (job: DispatchJob, patch: JobPatch) => {
-    if (!api.isReady() || busy) return;
+  const save = async (job: DispatchJob, patch: JobPatch, keepBoard = false) => {
+    if (!api.isReady() || busy) return false;
     setBusy(true);
     setNotice("");
     try {
-      await api.update(job.id, patch);
+      await api.update(job.id, patch, keepBoard);
       ++request.current;
       setSelection(null);
+      return true;
     } catch (cause) {
       setNotice(
         cause instanceof Error ? cause.message : "ไม่สามารถบันทึกได้ กรุณาลองอีกครั้ง",
       );
+      return false;
     } finally {
       setBusy(false);
     }
@@ -217,10 +224,22 @@ export function DispatchPage() {
       selection?.scope !== api.snapshot?.scope);
   const disabled = !api.connected || busy;
   const snapshot = api.snapshot;
-  const confirmedColumns = Object.fromEntries(stages.map((stage) => [
-    stage,
-    snapshot?.jobs.filter((job) => job.stage === stage && !jobIsFuture(job, snapshot.day)) ?? [],
-  ]));
+  const activeOrder = snapshot && boardOrder?.scope === snapshot.scope && boardOrder.day === snapshot.day
+    ? boardOrder.ids
+    : null;
+  const currentJobs = snapshot?.jobs.filter((job) => !jobIsFuture(job, snapshot.day)) ?? [];
+  const displayedStage = (job: DispatchJob) =>
+    pendingDrop?.scope === snapshot?.scope && job.id === pendingDrop?.id &&
+    job.version === pendingDrop.version && job.stage === pendingDrop.stage
+      ? pendingDrop.destination
+      : job.stage;
+  const confirmedColumns = Object.fromEntries(stages.map((stage) => {
+    const jobs = currentJobs.filter((job) => displayedStage(job) === stage);
+    const order = activeOrder?.[stage];
+    if (!order) return [stage, jobs];
+    const rank = new Map(order.map((id, index) => [id, index]));
+    return [stage, jobs.sort((a, b) => (rank.get(a.id) ?? order.length) - (rank.get(b.id) ?? order.length))];
+  }));
   const columns = !disabled && dragged?.scope === snapshot?.scope && previewColumns
     ? previewColumns
     : confirmedColumns;
@@ -272,16 +291,27 @@ export function DispatchPage() {
               }}
               onDragCancel={endDrag}
               onDragEnd={endDrag}
-              onValueCommit={(_, { event, overContainer }) => {
-                if (disabled || !dragged || dragged.id !== event.active.id || snapshot.scope !== dragged.scope) return;
-                if (!event.over || !canMoveDispatchStage(dragged.stage, overContainer)) return;
-                if (event.over.id !== overContainer && !columns[overContainer]?.some((item) => item.id === event.over?.id)) return;
+              onValueCommit={async (placement, { event, overContainer }) => {
+                if (disabled || !api.isReady() || !dragged || dragged.id !== event.active.id || snapshot.scope !== dragged.scope) return;
+                const target = event.over?.id;
+                if (!target || (target !== overContainer && !columns[overContainer]?.some((item) => item.id === target))) return;
+                if (overContainer !== dragged.stage && !canMoveDispatchStage(dragged.stage, overContainer)) return;
                 const job = snapshot.jobs.find((value) => value.id === dragged.id);
                 if (!job || job.version !== dragged.version || job.stage !== dragged.stage || jobIsFuture(job, snapshot.day)) {
                   setNotice("งานนี้มีการเปลี่ยนแปลงแล้ว กรุณาโหลดข้อมูลล่าสุด");
                   return;
                 }
-                void save(job, { version: dragged.version, stage: overContainer });
+                setBoardOrder({
+                  scope: snapshot.scope,
+                  day: snapshot.day,
+                  ids: Object.fromEntries(stages.map((stage) => [stage, placement[stage].map(jobId)])),
+                });
+                if (overContainer === dragged.stage) return;
+                setPendingDrop({ ...dragged, destination: overContainer });
+                if (!await save(job, { version: dragged.version, stage: overContainer }, true)) {
+                  setBoardOrder(boardOrder);
+                }
+                setPendingDrop(null);
               }}
             >
               <KanbanBoard className="dispatch-board" aria-label="งานจัดส่งวันนี้">
@@ -292,7 +322,7 @@ export function DispatchPage() {
                       key={stage}
                       value={stage}
                       render={<section />}
-                      className={`dispatch-column${dragged && canMoveDispatchStage(dragged.stage, stage) ? " dispatch-drop-target" : ""}`}
+                      className="dispatch-column"
                       aria-label={stageLabels[stage]}
                     >
                       <h2>
@@ -328,10 +358,7 @@ export function DispatchPage() {
                 className="dispatch-drag-overlay"
                 {...(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? { dropAnimation: null } : {})}
               >
-                {({ value }) => {
-                  const job = snapshot.jobs.find((item) => item.id === value);
-                  return job && <div className="dispatch-card"><JobCardContent job={job} snapshot={snapshot} /></div>;
-                }}
+                <div className="dispatch-drag-outline" />
               </KanbanOverlay>
             </Kanban>
             {futureJobs.length > 0 && (
