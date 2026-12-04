@@ -122,7 +122,6 @@ function JobCardContent({ job, snapshot }: { job: DispatchJob; snapshot: Dispatc
 }
 
 const jobId = (job: DispatchJob) => job.id;
-const keepServerOrder = () => {};
 
 type DraggedJob = Pick<DispatchJob, "id" | "version" | "stage"> & {
   scope: string;
@@ -146,6 +145,7 @@ export function DispatchPage() {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [dragged, setDragged] = useState<DraggedJob | null>(null);
+  const [previewColumns, setPreviewColumns] = useState<Record<string, DispatchJob[]> | null>(null);
   const request = useRef(0);
   const latestSnapshot = useRef(api.snapshot);
   latestSnapshot.current = api.snapshot;
@@ -217,10 +217,17 @@ export function DispatchPage() {
       selection?.scope !== api.snapshot?.scope);
   const disabled = !api.connected || busy;
   const snapshot = api.snapshot;
-  const columns = Object.fromEntries(stages.map((stage) => [
+  const confirmedColumns = Object.fromEntries(stages.map((stage) => [
     stage,
     snapshot?.jobs.filter((job) => job.stage === stage && !jobIsFuture(job, snapshot.day)) ?? [],
   ]));
+  const columns = !disabled && dragged?.scope === snapshot?.scope && previewColumns
+    ? previewColumns
+    : confirmedColumns;
+  const endDrag = () => {
+    setDragged(null);
+    setPreviewColumns(null);
+  };
   const futureJobs = snapshot?.jobs.filter((job) => jobIsFuture(job, snapshot.day)) ?? [];
   const openCard = (button: HTMLElement, id: string) => {
     trigger.current = button;
@@ -253,18 +260,22 @@ export function DispatchPage() {
             <Kanban
               key={snapshot.scope}
               value={columns}
-              onValueChange={keepServerOrder}
+              onValueChange={setPreviewColumns}
+              restoreOnCancel
+              canPreviewItem={(column) => !!dragged && !disabled &&
+                (column === dragged.stage || canMoveDispatchStage(dragged.stage, column))}
               getItemValue={jobId}
               accessibility={{ screenReaderInstructions: { draggable: "กด Space เพื่อย้ายงาน ใช้ปุ่มลูกศรเลือกคอลัมน์ กด Space เพื่อวาง หรือ Escape เพื่อยกเลิก" } }}
               onDragStart={({ active }) => {
                 const job = snapshot.jobs.find((item) => item.id === active.id);
                 if (job) setDragged({ id: job.id, version: job.version, stage: job.stage, scope: snapshot.scope });
               }}
-              onDragCancel={() => setDragged(null)}
-              onDragEnd={() => setDragged(null)}
-              onMove={({ event, overContainer }) => {
+              onDragCancel={endDrag}
+              onDragEnd={endDrag}
+              onValueCommit={(_, { event, overContainer }) => {
                 if (disabled || !dragged || dragged.id !== event.active.id || snapshot.scope !== dragged.scope) return;
-                if (!canMoveDispatchStage(dragged.stage, overContainer)) return;
+                if (!event.over || !canMoveDispatchStage(dragged.stage, overContainer)) return;
+                if (event.over.id !== overContainer && !columns[overContainer]?.some((item) => item.id === event.over?.id)) return;
                 const job = snapshot.jobs.find((value) => value.id === dragged.id);
                 if (!job || job.version !== dragged.version || job.stage !== dragged.stage || jobIsFuture(job, snapshot.day)) {
                   setNotice("งานนี้มีการเปลี่ยนแปลงแล้ว กรุณาโหลดข้อมูลล่าสุด");
@@ -293,7 +304,7 @@ export function DispatchPage() {
                           const label = `ดูรายละเอียด ${job.productId}`;
                           const content = <JobCardContent job={job} snapshot={snapshot} />;
                           return (
-                            <KanbanItem key={job.id} value={job.id} disabled={disabled}>
+                            <KanbanItem key={job.id} value={job.id} disabled={disabled} className="dispatch-sortable-card">
                               <KanbanItemHandle
                                 render={<button type="button" disabled={disabled} />}
                                 className="dispatch-card dispatch-card-handle"

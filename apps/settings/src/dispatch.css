@@ -193,6 +193,14 @@
   flex-direction: column;
   gap: 10px;
 }
+.dispatch-sortable-card[data-dragging="true"] .dispatch-card {
+  border-style: dashed;
+  border-color: #a1a1a1;
+  background: #262626;
+}
+.dispatch-sortable-card[data-dragging="true"] .dispatch-card > span {
+  visibility: hidden;
+}
 .dispatch-drop-target {
   border-color: #a1a1a1;
   border-style: dashed;

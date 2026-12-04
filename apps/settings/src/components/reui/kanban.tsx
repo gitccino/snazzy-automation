@@ -178,6 +178,7 @@ export interface KanbanRootProps<T> extends Omit<
   getItemValue: (item: T) => string
   children: ReactNode
   onMove?: (event: KanbanMoveEvent) => void
+  canPreviewItem?: (column: string) => boolean
   onValueCommit?: (
     value: Record<string, T[]>,
     meta: KanbanCommitMeta<T>
@@ -198,6 +199,7 @@ function Kanban<T>({
   className,
   render,
   onMove,
+  canPreviewItem,
   onValueCommit,
   restoreOnCancel = false,
   onDragStart,
@@ -303,14 +305,14 @@ function Kanban<T>({
         return [{ id: overId }]
       }
 
-      if (onMove) return []
+      if (onMove || canPreviewItem) return []
 
       // Between droppables: hold the last target so the preview stays put.
       return lastOverIdRef.current != null
         ? [{ id: lastOverIdRef.current }]
         : rectIntersection(args)
     },
-    [columns, getItemValue, isColumn, onMove]
+    [columns, getItemValue, isColumn, onMove, canPreviewItem]
   )
 
   const commitChange = useCallback(
@@ -411,14 +413,19 @@ function Kanban<T>({
       }
 
       const { active, over } = event
-      if (!over) return
 
       if (isColumn(active.id)) return
 
       const activeContainer = findContainer(active.id)
-      const overContainer = findContainer(over.id)
+      const overContainer = over ? findContainer(over.id) : undefined
 
-      if (!activeContainer || !overContainer) {
+      if (canPreviewItem && (!overContainer || !canPreviewItem(overContainer))) {
+        const origin = dragOriginRef.current
+        if (origin && columns !== origin.value) setColumns(origin.value)
+        return
+      }
+
+      if (!over || !activeContainer || !overContainer) {
         return
       }
 
@@ -457,7 +464,7 @@ function Kanban<T>({
           (item: T) => getItemValue(item) === over.id
         )
 
-        if (activeIndex !== overIndex) {
+        if (overIndex !== -1 && activeIndex !== overIndex) {
           setColumns({
             ...columns,
             [container]: arrayMove(columns[container], activeIndex, overIndex),
@@ -465,7 +472,7 @@ function Kanban<T>({
         }
       }
     },
-    [findContainer, getItemValue, isColumn, setColumns, columns, onMove]
+    [findContainer, getItemValue, isColumn, setColumns, columns, onMove, canPreviewItem]
   )
 
   const handleDragCancel = useCallback(
