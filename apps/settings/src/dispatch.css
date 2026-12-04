@@ -19,6 +19,8 @@
   --dispatch-border: oklch(1 0 0 / 10%);
   --dispatch-input: oklch(1 0 0 / 15%);
   --dispatch-ring: oklch(0.556 0 0);
+  --dispatch-drag-border: #373737;
+  --dispatch-drag-fill: #26262624;
   --dispatch-danger: oklch(0.704 0.191 22.216);
   --dispatch-danger-foreground: var(--dispatch-danger);
   --dispatch-warning-foreground: var(--color-yellow-500);
@@ -38,6 +40,8 @@
   --dispatch-border: oklch(0.922 0 0);
   --dispatch-input: oklch(0.922 0 0);
   --dispatch-ring: oklch(0.708 0 0);
+  --dispatch-drag-border: var(--dispatch-ring);
+  --dispatch-drag-fill: color-mix(in oklab, var(--dispatch-muted-foreground) 10%, transparent);
   --dispatch-danger: oklch(0.577 0.245 27.325);
   --dispatch-danger-foreground: var(--color-red-800);
   --dispatch-warning-foreground: var(--color-yellow-900);
@@ -256,9 +260,9 @@
 .dispatch-drag-outline {
   width: 100%;
   height: 100%;
-  border: 2px dashed var(--dispatch-border);
+  border: 2px dashed var(--dispatch-drag-border);
   border-radius: 12px;
-  background: color-mix(in oklab, var(--dispatch-muted) 10%, transparent);
+  background: var(--dispatch-drag-fill);
 }
 @media (prefers-reduced-motion: reduce) {
   [data-slot="kanban-item"], .dispatch-drag-overlay {

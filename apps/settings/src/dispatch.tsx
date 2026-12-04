@@ -393,10 +393,9 @@ export function DispatchPage() {
               <KanbanOverlay
                 aria-hidden
                 className="dispatch-drag-overlay"
-                data-dispatch-theme={theme}
                 {...(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? { dropAnimation: null } : {})}
               >
-                <div className="dispatch-drag-outline" />
+                <div className="dispatch-drag-outline" data-dispatch-theme={theme} />
               </KanbanOverlay>
             </Kanban>
             {futureJobs.length > 0 && (
