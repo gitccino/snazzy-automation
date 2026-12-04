@@ -1,13 +1,15 @@
 import { z } from "zod";
 
-export const stages = ["waiting", "preparing", "ready", "sent"] as const;
+import { dispatchStages, type DispatchStage } from "../../../src/messenger/dispatch-stage";
+
+export const stages = dispatchStages;
 export const stageLabels = {
   waiting: "รอเตรียม",
   preparing: "กำลังเตรียม",
   ready: "พร้อมส่ง",
   sent: "ส่งแล้ว",
 } satisfies Record<Stage, string>;
-export type Stage = (typeof stages)[number];
+export type Stage = DispatchStage;
 const timestamp = z
   .string()
   .refine((value) => Number.isFinite(Date.parse(value)));

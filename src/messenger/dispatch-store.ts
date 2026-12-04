@@ -1,8 +1,8 @@
 import { z } from "zod";
 import { bangkokDay, validDay } from "./parser";
+import { canMoveDispatchStage, dispatchStages, type DispatchStage } from "./dispatch-stage";
 import type { Completion, CreateDelivery, Delivery } from "./types";
 
-export type DispatchStage = "waiting" | "preparing" | "ready" | "sent";
 export type DispatchJob = {
   id: string;
   productId: string;
@@ -22,7 +22,7 @@ export type DispatchEdit = {
 };
 const jobRowSchema = z.object({
   id: z.string(), legacy_record_id: z.string().nullable(), product_record_id: z.string(),
-  product_id: z.string(), method_id: z.string(), stage: z.enum(["waiting", "preparing", "ready", "sent"]), delivery_day: z.string(),
+  product_id: z.string(), method_id: z.string(), stage: z.enum(dispatchStages), delivery_day: z.string(),
   scheduled_at: z.string().nullable(), schedule_type: z.enum(["Immediate", "Scheduled", "Unscheduled"]),
   registered_at: z.string(), submitter_user_id: z.string(), submitter_name: z.string(),
   source_group_id: z.string(), source_message_id: z.string(), source_event_id: z.string(),
@@ -46,9 +46,6 @@ const lineDelivery = (r: JobRow): Delivery => ({
   status: r.stage === "sent" ? "Done" : "Pending", completedAt: r.completed_at,
   completedByUserId: r.completed_by_user_id, completedByName: r.completed_by_name,
 });
-const nextStage: Record<DispatchStage, DispatchStage | null> = {
-  waiting: "preparing", preparing: "ready", ready: "sent", sent: null,
-};
 const placeholders = (values: string[]) => values.map(() => "?").join(",");
 export function createDispatchStore(db: D1Database) {
   async function ready() {
@@ -98,8 +95,8 @@ export function createDispatchStore(db: D1Database) {
       const existing = await row(id, groups);
       if (!existing) return "not_found";
       if (existing.version !== input.version) return "conflict";
-      if (input.stage !== undefined && input.stage !== nextStage[existing.stage]) return "invalid";
-      if (existing.stage === "sent") return "invalid";
+      if (input.stage !== undefined && !canMoveDispatchStage(existing.stage, input.stage)) return "invalid";
+      if (existing.stage === "sent" && input.stage === undefined) return "invalid";
       const method = input.methodId ?? existing.method_id;
       if (!(await db.prepare("SELECT id FROM dispatch_methods WHERE id=?").bind(method).first())) return "invalid";
       const scheduled = input.scheduledAt === undefined ? existing.scheduled_at : input.scheduledAt;
@@ -113,21 +110,19 @@ export function createDispatchStore(db: D1Database) {
           .bind(existing.source_group_id, day, existing.product_id, id).first();
         if (duplicate) return "invalid";
       }
-      const claimed = existing.stage === "waiting" && stage === "preparing";
+      const takeClaim = input.stage === "preparing" && existing.claimed_by === null;
+      const claimedBy = stage === "waiting" ? null : takeClaim ? actor.id : existing.claimed_by;
+      const claimedByName = stage === "waiting" ? null : takeClaim ? actor.name : existing.claimed_by_name;
+      const completed = stage === "sent";
       const result = await db.prepare(`UPDATE dispatch_jobs SET method_id=?,stage=?,scheduled_at=?,delivery_day=?,
-        schedule_type=?,claimed_by=CASE WHEN ? THEN ? ELSE claimed_by END,
-        claimed_by_name=CASE WHEN ? THEN ? ELSE claimed_by_name END,
-        completed_at=CASE WHEN ? THEN ? ELSE completed_at END,
-        completed_by_user_id=CASE WHEN ? THEN ? ELSE completed_by_user_id END,
-        completed_by_name=CASE WHEN ? THEN ? ELSE completed_by_name END,version=version+1
+        schedule_type=?,claimed_by=?,claimed_by_name=?,completed_at=?,completed_by_user_id=?,completed_by_name=?,version=version+1
         WHERE id=? AND version=? AND stage=? AND source_group_id IN (${placeholders(groups)})
         AND EXISTS(SELECT 1 FROM dispatch_meta WHERE id=1 AND active=1)
         AND NOT EXISTS(SELECT 1 FROM dispatch_jobs AS other WHERE other.source_group_id=dispatch_jobs.source_group_id
           AND other.product_id=dispatch_jobs.product_id AND other.delivery_day=? AND other.id!=dispatch_jobs.id) RETURNING id`)
         .bind(method, stage, canonical, day, input.scheduledAt === undefined ? existing.schedule_type : canonical === null ? "Unscheduled" : "Scheduled",
-          claimed ? 1 : 0, actor.id, claimed ? 1 : 0, actor.name,
-          stage === "sent" ? 1 : 0, now, stage === "sent" ? 1 : 0, actor.id,
-          stage === "sent" ? 1 : 0, actor.name, id, input.version, existing.stage, ...groups, day).first<{id: string}>();
+          claimedBy, claimedByName, completed ? now : null, completed ? actor.id : null,
+          completed ? actor.name : null, id, input.version, existing.stage, ...groups, day).first<{id: string}>();
       return result !== null ? "updated" : "conflict";
     },
     async methodForAlias(alias: string) {

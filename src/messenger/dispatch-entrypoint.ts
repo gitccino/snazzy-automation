@@ -1,5 +1,6 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { z } from "zod";
+import { dispatchStages } from "./dispatch-stage";
 import type { Env } from "../env";
 import { loadSettingsSnapshot } from "../settings/runtime";
 import { todayBangkokDate } from "../shared/time";
@@ -7,7 +8,7 @@ import { createDispatchStore } from "./dispatch-store";
 
 const editSchema = z.strictObject({
   version: z.number().int().nonnegative(),
-  stage: z.enum(["waiting", "preparing", "ready", "sent"]).optional(),
+  stage: z.enum(dispatchStages).optional(),
   methodId: z.string().min(1).max(40).optional(),
   scheduledAt: z.iso.datetime({ offset: true }).nullable().optional(),
 }).refine(({ stage, methodId, scheduledAt }) =>

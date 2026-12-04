@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Dialog } from "@base-ui/react/dialog";
+import { canMoveDispatchStage } from "../../../src/messenger/dispatch-stage";
 import {
   Kanban,
   KanbanBoard,
@@ -221,7 +222,6 @@ export function DispatchPage() {
     snapshot?.jobs.filter((job) => job.stage === stage && !jobIsFuture(job, snapshot.day)) ?? [],
   ]));
   const futureJobs = snapshot?.jobs.filter((job) => jobIsFuture(job, snapshot.day)) ?? [];
-  const nextStage = dragged ? stages[stages.indexOf(dragged.stage) + 1] : undefined;
   const openCard = (button: HTMLElement, id: string) => {
     trigger.current = button;
     void openDetail(id);
@@ -264,13 +264,13 @@ export function DispatchPage() {
               onDragEnd={() => setDragged(null)}
               onMove={({ event, overContainer }) => {
                 if (disabled || !dragged || dragged.id !== event.active.id || snapshot.scope !== dragged.scope) return;
-                if (nextStage !== overContainer) return;
+                if (!canMoveDispatchStage(dragged.stage, overContainer)) return;
                 const job = snapshot.jobs.find((value) => value.id === dragged.id);
                 if (!job || job.version !== dragged.version || job.stage !== dragged.stage || jobIsFuture(job, snapshot.day)) {
                   setNotice("งานนี้มีการเปลี่ยนแปลงแล้ว กรุณาโหลดข้อมูลล่าสุด");
                   return;
                 }
-                void save(job, { version: dragged.version, stage: nextStage });
+                void save(job, { version: dragged.version, stage: overContainer });
               }}
             >
               <KanbanBoard className="dispatch-board" aria-label="งานจัดส่งวันนี้">
@@ -281,7 +281,7 @@ export function DispatchPage() {
                       key={stage}
                       value={stage}
                       render={<section />}
-                      className={`dispatch-column${nextStage === stage ? " dispatch-drop-target" : ""}`}
+                      className={`dispatch-column${dragged && canMoveDispatchStage(dragged.stage, stage) ? " dispatch-drop-target" : ""}`}
                       aria-label={stageLabels[stage]}
                     >
                       <h2>
@@ -293,22 +293,16 @@ export function DispatchPage() {
                           const label = `ดูรายละเอียด ${job.productId}`;
                           const content = <JobCardContent job={job} snapshot={snapshot} />;
                           return (
-                            <KanbanItem key={job.id} value={job.id} disabled={disabled || stage === "sent"} className={stage === "sent" ? "opacity-100" : undefined}>
-                              {stage === "sent" ? (
-                                <button type="button" className="dispatch-card" disabled={disabled} aria-label={label} onClick={(event) => openCard(event.currentTarget, job.id)}>
-                                  {content}
-                                </button>
-                              ) : (
-                                <KanbanItemHandle
-                                  render={<button type="button" disabled={disabled} />}
-                                  className="dispatch-card dispatch-card-handle"
-                                  aria-label={label}
-                                  aria-keyshortcuts="Space"
-                                  onClick={(event) => openCard(event.currentTarget, job.id)}
-                                >
-                                  {content}
-                                </KanbanItemHandle>
-                              )}
+                            <KanbanItem key={job.id} value={job.id} disabled={disabled}>
+                              <KanbanItemHandle
+                                render={<button type="button" disabled={disabled} />}
+                                className="dispatch-card dispatch-card-handle"
+                                aria-label={label}
+                                aria-keyshortcuts="Space"
+                                onClick={(event) => openCard(event.currentTarget, job.id)}
+                              >
+                                {content}
+                              </KanbanItemHandle>
                             </KanbanItem>
                           );
                         })}
@@ -412,10 +406,8 @@ export function DispatchPage() {
                           {stages
                             .filter(
                               (stage) =>
-                                stages.indexOf(stage) >=
-                                  stages.indexOf(selection.job.stage) &&
-                                stages.indexOf(stage) <=
-                                  stages.indexOf(selection.job.stage) + 1,
+                                stage === selection.job.stage ||
+                                canMoveDispatchStage(selection.job.stage, stage),
                             )
                             .map((stage) => (
                               <option key={stage} value={stage}>
@@ -504,7 +496,7 @@ export function DispatchPage() {
               {selection?.kind === "detail" && (
                 <button
                   className="dispatch-button dispatch-primary"
-                  disabled={disabled || stale || selection.job.stage === "sent"}
+                  disabled={disabled || stale}
                   onClick={() =>
                     setSelection({
                       kind: "editing",
@@ -526,9 +518,9 @@ export function DispatchPage() {
                     disabled ||
                     stale ||
                     (selection.stage === selection.job.stage &&
-                      selection.methodId === selection.job.methodId &&
-                      selection.scheduledAt ===
-                        toBangkok(selection.job.scheduledAt))
+                      (selection.job.stage === "sent" ||
+                        (selection.methodId === selection.job.methodId &&
+                          selection.scheduledAt === toBangkok(selection.job.scheduledAt))))
                   }
                   onClick={() => {
                     try {
