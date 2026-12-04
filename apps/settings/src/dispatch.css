@@ -116,10 +116,11 @@
 .dispatch-card:disabled {
   opacity: 1;
 }
-.dispatch-card[draggable="true"] {
+.dispatch-card-handle {
   cursor: grab;
+  touch-action: manipulation;
 }
-.dispatch-card[draggable="true"]:active {
+.dispatch-card-handle:active {
   cursor: grabbing;
 }
 .dispatch-card-top,
@@ -187,8 +188,26 @@
   font-size: 12px;
   padding: 12px 0;
 }
+.dispatch-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
 .dispatch-drop-target {
+  border-color: #a1a1a1;
   border-style: dashed;
+}
+.dispatch-drag-overlay {
+  pointer-events: none;
+}
+.dispatch-drag-overlay .dispatch-card {
+  box-shadow: 0 12px 30px #0008;
+  border-color: #737373;
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-slot="kanban-item"], .dispatch-drag-overlay {
+    transition: none !important;
+  }
 }
 .dispatch-dialog-backdrop {
   position: fixed;

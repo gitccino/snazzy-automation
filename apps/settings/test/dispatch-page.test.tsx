@@ -197,7 +197,7 @@ it("revalidates a changed access scope even when the revision is lower", async (
   await connect(snapshot);
   current = { ...snapshot, scope: "changed-scope", revision: 0, jobs: [] };
   await act(async () => stream().revision(current));
-  await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+  await waitFor(() => expect(screen.queryByText("กำลังเชื่อมต่อใหม่")).toBeNull());
   expect(screen.queryByText("A-TEST-001")).toBeNull();
 });
 it("keeps a card in its confirmed stage until server acknowledgement", async () => {

@@ -1,5 +1,14 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Dialog } from "@base-ui/react/dialog";
+import {
+  Kanban,
+  KanbanBoard,
+  KanbanColumn,
+  KanbanColumnContent,
+  KanbanItem,
+  KanbanItemHandle,
+  KanbanOverlay,
+} from "./components/reui/kanban";
 import { fromBangkok, toBangkok } from "./fields";
 import {
   clockTime,
@@ -89,35 +98,10 @@ function methodBadge(methodId: string, methods: DispatchSnapshot["methods"]) {
     </span>
   );
 }
-function JobCard({
-  job,
-  snapshot,
-  disabled,
-  onOpen,
-  onDrag,
-}: {
-  job: DispatchJob;
-  snapshot: DispatchSnapshot;
-  disabled: boolean;
-  onOpen: () => void;
-  onDrag: (id: string | null) => void;
-}) {
+function JobCardContent({ job, snapshot }: { job: DispatchJob; snapshot: DispatchSnapshot }) {
   const future = jobIsFuture(job, snapshot.day);
   return (
-    <button
-      type="button"
-      className="dispatch-card"
-      disabled={disabled}
-      onClick={onOpen}
-      draggable={!disabled}
-      onDragStart={(event) => {
-        event.dataTransfer.effectAllowed = "move";
-        event.dataTransfer.setData("text/plain", job.id);
-        onDrag(job.id);
-      }}
-      onDragEnd={() => onDrag(null)}
-      aria-label={`ดูรายละเอียด ${job.productId}`}
-    >
+    <>
       <span className="dispatch-card-top">
         <strong>{job.productId}</strong>
         {methodBadge(job.methodId, snapshot.methods)}
@@ -132,9 +116,17 @@ function JobCard({
           {clockTime(job.scheduledAt ?? job.recordedAt)}
         </time>
       </span>
-    </button>
+    </>
   );
 }
+
+const jobId = (job: DispatchJob) => job.id;
+const keepServerOrder = () => {};
+
+type DraggedJob = Pick<DispatchJob, "id" | "version" | "stage"> & {
+  scope: string;
+};
+
 type Selection =
   | { kind: "loading"; id: string; scope: string }
   | { kind: "detail"; job: DispatchDetail; scope: string }
@@ -152,7 +144,7 @@ export function DispatchPage() {
   const [selection, setSelection] = useState<Selection | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
-  const [dragged, setDragged] = useState<string | null>(null);
+  const [dragged, setDragged] = useState<DraggedJob | null>(null);
   const request = useRef(0);
   const latestSnapshot = useRef(api.snapshot);
   latestSnapshot.current = api.snapshot;
@@ -224,23 +216,16 @@ export function DispatchPage() {
       selection?.scope !== api.snapshot?.scope);
   const disabled = !api.connected || busy;
   const snapshot = api.snapshot;
-  const card = (job: DispatchJob) =>
-    snapshot && (
-      <JobCard
-        key={job.id}
-        job={job}
-        snapshot={snapshot}
-        disabled={disabled}
-        onDrag={setDragged}
-        onOpen={() => {
-          trigger.current =
-            document.activeElement instanceof HTMLElement
-              ? document.activeElement
-              : null;
-          void openDetail(job.id);
-        }}
-      />
-    );
+  const columns = Object.fromEntries(stages.map((stage) => [
+    stage,
+    snapshot?.jobs.filter((job) => job.stage === stage && !jobIsFuture(job, snapshot.day)) ?? [],
+  ]));
+  const futureJobs = snapshot?.jobs.filter((job) => jobIsFuture(job, snapshot.day)) ?? [];
+  const nextStage = dragged ? stages[stages.indexOf(dragged.stage) + 1] : undefined;
+  const openCard = (button: HTMLElement, id: string) => {
+    trigger.current = button;
+    void openDetail(id);
+  };
   return (
     <main className="dispatch-page">
       <div
@@ -265,67 +250,96 @@ export function DispatchPage() {
         )}
         {snapshot && (
           <>
-            <div className="dispatch-board" aria-label="งานจัดส่งวันนี้">
-              {stages.map((stage) => {
-                const jobs = snapshot.jobs.filter(
-                  (job) =>
-                    job.stage === stage && !jobIsFuture(job, snapshot.day),
-                );
-                return (
-                  <section
-                    key={stage}
-                    className={`dispatch-column ${dragged ? "dispatch-drop-target" : ""}`}
-                    aria-label={stageLabels[stage]}
-                    onDragOver={(event) => {
-                      if (!disabled) {
-                        event.preventDefault();
-                        event.dataTransfer.dropEffect = "move";
-                      }
-                    }}
-                    onDrop={(event) => {
-                      event.preventDefault();
-                      if (disabled || !dragged) return;
-                      const job = snapshot.jobs.find(
-                        (value) => value.id === dragged,
-                      );
-                      setDragged(null);
-                      if (
-                        job &&
-                        stages.indexOf(stage) === stages.indexOf(job.stage) + 1
-                      )
-                        void save(job, { version: job.version, stage });
-                    }}
-                  >
-                    <h2>
-                      {stageLabels[stage]}
-                      <span className="dispatch-count">{jobs.length}</span>
-                    </h2>
-                    {jobs.map(card)}
-                    {jobs.length === 0 && (
-                      <p className="dispatch-empty">ยังไม่มีงาน</p>
-                    )}
-                  </section>
-                );
-              })}
-            </div>
-            {snapshot.jobs.some((job) => jobIsFuture(job, snapshot.day)) && (
-              <section
-                className="dispatch-column dispatch-scheduled"
-                aria-label="งานตามวันนัด"
+            <Kanban
+              key={snapshot.scope}
+              value={columns}
+              onValueChange={keepServerOrder}
+              getItemValue={jobId}
+              accessibility={{ screenReaderInstructions: { draggable: "กด Space เพื่อย้ายงาน ใช้ปุ่มลูกศรเลือกคอลัมน์ กด Space เพื่อวาง หรือ Escape เพื่อยกเลิก" } }}
+              onDragStart={({ active }) => {
+                const job = snapshot.jobs.find((item) => item.id === active.id);
+                if (job) setDragged({ id: job.id, version: job.version, stage: job.stage, scope: snapshot.scope });
+              }}
+              onDragCancel={() => setDragged(null)}
+              onDragEnd={() => setDragged(null)}
+              onMove={({ event, overContainer }) => {
+                if (disabled || !dragged || dragged.id !== event.active.id || snapshot.scope !== dragged.scope) return;
+                if (nextStage !== overContainer) return;
+                const job = snapshot.jobs.find((value) => value.id === dragged.id);
+                if (!job || job.version !== dragged.version || job.stage !== dragged.stage || jobIsFuture(job, snapshot.day)) {
+                  setNotice("งานนี้มีการเปลี่ยนแปลงแล้ว กรุณาโหลดข้อมูลล่าสุด");
+                  return;
+                }
+                void save(job, { version: dragged.version, stage: nextStage });
+              }}
+            >
+              <KanbanBoard className="dispatch-board" aria-label="งานจัดส่งวันนี้">
+                {stages.map((stage) => {
+                  const jobs = columns[stage] ?? [];
+                  return (
+                    <KanbanColumn
+                      key={stage}
+                      value={stage}
+                      render={<section />}
+                      className={`dispatch-column${nextStage === stage ? " dispatch-drop-target" : ""}`}
+                      aria-label={stageLabels[stage]}
+                    >
+                      <h2>
+                        {stageLabels[stage]}
+                        <span className="dispatch-count">{jobs.length}</span>
+                      </h2>
+                      <KanbanColumnContent value={stage} className="dispatch-card-list">
+                        {jobs.map((job) => {
+                          const label = `ดูรายละเอียด ${job.productId}`;
+                          const content = <JobCardContent job={job} snapshot={snapshot} />;
+                          return (
+                            <KanbanItem key={job.id} value={job.id} disabled={disabled || stage === "sent"} className={stage === "sent" ? "opacity-100" : undefined}>
+                              {stage === "sent" ? (
+                                <button type="button" className="dispatch-card" disabled={disabled} aria-label={label} onClick={(event) => openCard(event.currentTarget, job.id)}>
+                                  {content}
+                                </button>
+                              ) : (
+                                <KanbanItemHandle
+                                  render={<button type="button" disabled={disabled} />}
+                                  className="dispatch-card dispatch-card-handle"
+                                  aria-label={label}
+                                  aria-keyshortcuts="Space"
+                                  onClick={(event) => openCard(event.currentTarget, job.id)}
+                                >
+                                  {content}
+                                </KanbanItemHandle>
+                              )}
+                            </KanbanItem>
+                          );
+                        })}
+                        {jobs.length === 0 && <p className="dispatch-empty">ยังไม่มีงาน</p>}
+                      </KanbanColumnContent>
+                    </KanbanColumn>
+                  );
+                })}
+              </KanbanBoard>
+              <KanbanOverlay
+                aria-hidden
+                className="dispatch-drag-overlay"
+                {...(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? { dropAnimation: null } : {})}
               >
+                {({ value }) => {
+                  const job = snapshot.jobs.find((item) => item.id === value);
+                  return job && <div className="dispatch-card"><JobCardContent job={job} snapshot={snapshot} /></div>;
+                }}
+              </KanbanOverlay>
+            </Kanban>
+            {futureJobs.length > 0 && (
+              <section className="dispatch-column dispatch-scheduled" aria-label="งานตามวันนัด">
                 <h2>
                   งานตามวันนัด
-                  <span className="dispatch-count">
-                    {
-                      snapshot.jobs.filter((job) =>
-                        jobIsFuture(job, snapshot.day),
-                      ).length
-                    }
-                  </span>
+                  <span className="dispatch-count">{futureJobs.length}</span>
                 </h2>
-                {snapshot.jobs
-                  .filter((job) => jobIsFuture(job, snapshot.day))
-                  .map(card)}
+                {futureJobs.map((job) => (
+                  <button key={job.id} type="button" className="dispatch-card" disabled={disabled} aria-label={`ดูรายละเอียด ${job.productId}`} onClick={(event) => openCard(event.currentTarget, job.id)}>
+                    <JobCardContent job={job} snapshot={snapshot} />
+                  </button>
+                ))}
               </section>
             )}
           </>
