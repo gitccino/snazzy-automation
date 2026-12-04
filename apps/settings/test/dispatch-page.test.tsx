@@ -107,6 +107,31 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("switches the board and job dialog theme and remembers the choice", async () => {
+  const snapshot = sample();
+  vi.stubGlobal("fetch", vi.fn(async (url: string) =>
+    ok(url === "/api/dispatch" ? snapshot : { ...snapshot.jobs[0], originalText: null }),
+  ));
+  localStorage.removeItem("snazzy-dispatch-theme");
+  try {
+    const first = render(<DispatchPage />);
+    await connect(snapshot);
+    fireEvent.click(screen.getByRole("button", { name: "เปลี่ยนเป็นโหมดสว่าง" }));
+    expect(screen.getByRole("main").getAttribute("data-dispatch-theme")).toBe("light");
+    fireEvent.click(screen.getByRole("button", { name: "ดูรายละเอียด A-TEST-001" }));
+    expect((await screen.findByRole("dialog")).getAttribute("data-dispatch-theme")).toBe("light");
+    first.unmount();
+
+    render(<DispatchPage />);
+    await connect(snapshot);
+    expect(screen.getByRole("main").getAttribute("data-dispatch-theme")).toBe("light");
+    fireEvent.click(screen.getByRole("button", { name: "เปลี่ยนเป็นโหมดมืด" }));
+    expect(screen.getByRole("main").getAttribute("data-dispatch-theme")).toBe("dark");
+  } finally {
+    localStorage.removeItem("snazzy-dispatch-theme");
+  }
+});
+
 it("requires a live stream signal and verified snapshot before showing interactive jobs", async () => {
   const snapshot = sample();
   vi.stubGlobal(

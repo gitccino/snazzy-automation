@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Dialog } from "@base-ui/react/dialog";
+import { Moon02Icon, Sun01Icon } from "@hugeicons/core-free-icons";
 import { canMoveDispatchStage } from "../../../src/messenger/dispatch-stage";
 import {
   Kanban,
@@ -25,6 +26,16 @@ import {
 } from "./dispatch-model";
 import { useDispatch } from "./use-dispatch";
 import "./dispatch.css";
+
+const dispatchThemeKey = "snazzy-dispatch-theme";
+
+function getDispatchTheme(): "light" | "dark" {
+  try {
+    return localStorage.getItem(dispatchThemeKey) === "light" ? "light" : "dark";
+  } catch {
+    return "dark";
+  }
+}
 
 function Clock01() {
   return (
@@ -144,6 +155,18 @@ type Selection =
 
 export function DispatchPage() {
   const api = useDispatch();
+  const [theme, setTheme] = useState(getDispatchTheme);
+  const nextTheme = theme === "dark" ? "light" : "dark";
+  const themeLabel = nextTheme === "light" ? "เปลี่ยนเป็นโหมดสว่าง" : "เปลี่ยนเป็นโหมดมืด";
+  const themeIcon = nextTheme === "light" ? Sun01Icon : Moon02Icon;
+  const toggleTheme = () => {
+    setTheme(nextTheme);
+    try {
+      localStorage.setItem(dispatchThemeKey, nextTheme);
+    } catch {
+      // The current tab can still switch themes.
+    }
+  };
   const [selection, setSelection] = useState<Selection | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
@@ -253,7 +276,7 @@ export function DispatchPage() {
     void openDetail(id);
   };
   return (
-    <main className="dispatch-page">
+    <main className="dispatch-page" data-dispatch-theme={theme}>
       <div
         className="dispatch-content"
         inert={!api.connected}
@@ -261,8 +284,22 @@ export function DispatchPage() {
       >
         <header className="dispatch-header">
           <div>
-            <h1>งานจัดส่ง</h1>
-            {snapshot && <p>{dateLabel(snapshot.day)}</p>}
+            <button
+              type="button"
+              className="dispatch-theme-toggle"
+              aria-label={themeLabel}
+              title={themeLabel}
+              onClick={toggleTheme}
+            >
+              <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none"
+                stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                {themeIcon.map(([Tag, { key, ...attributes }]) => <Tag key={key} {...attributes} />)}
+              </svg>
+            </button>
+            <div className="dispatch-heading">
+              <h1>งานจัดส่ง</h1>
+              {snapshot && <p>{dateLabel(snapshot.day)}</p>}
+            </div>
           </div>
           <span className="dispatch-live">
             <i />
@@ -356,6 +393,7 @@ export function DispatchPage() {
               <KanbanOverlay
                 aria-hidden
                 className="dispatch-drag-overlay"
+                data-dispatch-theme={theme}
                 {...(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? { dropAnimation: null } : {})}
               >
                 <div className="dispatch-drag-outline" />
@@ -392,6 +430,7 @@ export function DispatchPage() {
           <Dialog.Backdrop className="dispatch-dialog-backdrop" />
           <Dialog.Popup
             className="dispatch-dialog"
+            data-dispatch-theme={theme}
             finalFocus={trigger}
             inert={!api.connected}
             aria-hidden={!api.connected || undefined}
