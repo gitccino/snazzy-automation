@@ -55,35 +55,27 @@ export function createLineReplyRepository(db: D1Database, clock: Clock) {
       const existing = await db.prepare('SELECT event_id FROM line_reply_dispatches WHERE event_id=?').bind(eventId).first();
       return existing ? 'duplicate' : 'head_changed';
     },
-    // Only this quote path may recover its own pre-send preparation. Never adopt
-    // legacy Workflow rows, which may reserve a queued operation.
-    async prepareDirectQuote(
+    async prepareStandaloneReply(
       input: Omit<PrepareDispatchInput, "candidateSequence">,
-    ): Promise<string | null> {
+    ): Promise<{ receivedAt: string; inserted: boolean } | null> {
       validateReplyMessages(input.messages);
-      const row = await db
-        .prepare(
-          `INSERT INTO line_reply_dispatches
-        (event_id,group_id,workflow_id,received_at,candidate_sequence,messages_json,phase,updated_at)
-        VALUES(?,?,?,?,NULL,?,'prepared',?)
-        ON CONFLICT(event_id) DO UPDATE SET event_id=excluded.event_id
-          WHERE line_reply_dispatches.group_id=excluded.group_id
-            AND line_reply_dispatches.workflow_id=excluded.workflow_id
-            AND line_reply_dispatches.candidate_sequence IS NULL AND line_reply_dispatches.phase='prepared'
-        RETURNING received_at`,
-        )
-        .bind(
-          input.eventId,
-          input.groupId,
-          input.workflowId,
-          input.receivedAt,
-          JSON.stringify(input.messages),
-          now(),
-        )
+      const { eventId, groupId, workflowId, receivedAt, messages } = input;
+      const inserted = await db.prepare(
+        `INSERT INTO line_reply_dispatches
+          (event_id,group_id,workflow_id,received_at,candidate_sequence,messages_json,phase,updated_at)
+          VALUES(?,?,?,?,NULL,?,'prepared',?)
+          ON CONFLICT(event_id) DO NOTHING RETURNING received_at`,
+      ).bind(eventId, groupId, workflowId, receivedAt, JSON.stringify(messages), now())
         .first<{ received_at: string }>();
-      return row?.received_at ?? null;
+      if (inserted) return { receivedAt: inserted.received_at, inserted: true };
+      const existing = await db.prepare(
+        `SELECT received_at FROM line_reply_dispatches
+          WHERE event_id=? AND group_id=? AND workflow_id=?
+            AND candidate_sequence IS NULL AND phase='prepared'`,
+      ).bind(eventId, groupId, workflowId).first<{ received_at: string }>();
+      return existing ? { receivedAt: existing.received_at, inserted: false } : null;
     },
-    async beginDirectQuote(
+    async beginStandaloneReply(
       input: Omit<PrepareDispatchInput, "candidateSequence">,
     ): Promise<boolean> {
       validateReplyMessages(input.messages);

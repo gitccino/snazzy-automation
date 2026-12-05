@@ -1,3 +1,4 @@
+import { dispatchCompleteRecoveryDelayMs, isDispatchComplete, replyDispatchComplete } from "../messenger/dispatch-complete-reply";
 import { replyMessengerQuote, isDirectMessengerQuote } from "../messenger/quote-reply";
 import { selectPendingVerification } from '../db/pending-verification';
 import { createWorkflowFeedbackRepository } from '../db/workflow-feedback';
@@ -119,6 +120,7 @@ interface LineCommandWorkflowParams {
   context?: OperationContext;
   receivedAt?: string;
   directMessengerQuote?: boolean;
+  directDispatchComplete?: boolean;
 }
 
 export class LineCommandWorkflow extends WorkflowEntrypoint<Env, LineCommandWorkflowParams> {
@@ -138,6 +140,15 @@ export class LineCommandWorkflow extends WorkflowEntrypoint<Env, LineCommandWork
       if(!input.payload.context && this.env.CONFIGURATION_MODE==='d1')throw new Error('legacy_context_requires_operator_resolution');
       return input.payload.context ?? await captureOperationContext(this.env,event.source.groupId);
     });
+    if (input.payload.directDispatchComplete && isDispatchComplete(event)) {
+      await step.sleepUntil("dispatch-complete-handoff",
+        new Date(Date.parse(receivedAt) + dispatchCompleteRecoveryDelayMs));
+      await step.do("recover-dispatch-complete", {
+        retries: { limit: 2, delay: "2 seconds" },
+        timeout: "30 seconds",
+      }, () => replyDispatchComplete(this.env, event, receivedAt, context, "workflow"));
+      return { status: "settled" as const };
+    }
     if (input.payload.directMessengerQuote && isDirectMessengerQuote(event)) {
       await step.do('direct-messenger-quote', attemptOptions, () =>
         replyMessengerQuote(this.env, event, receivedAt, context),

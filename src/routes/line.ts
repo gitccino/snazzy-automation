@@ -1,3 +1,4 @@
+import { isDispatchComplete, reserveDispatchComplete, replyDispatchComplete } from "../messenger/dispatch-complete-reply";
 import { createDispatchStore } from "../messenger/dispatch-store";
 import { isDirectMessengerQuote, replyMessengerQuote } from "../messenger/quote-reply";
 import { productFieldFetch, productFields } from '../shared/product-field-map';
@@ -187,6 +188,25 @@ export async function handleLineRoute(
     };
     for (const event of safe) {
       if (isDirectMessengerQuote(event)) continue;
+      if (dispatchActive && isDispatchComplete(event)) {
+        const reservation = await reserveDispatchComplete(env, event, receivedAt);
+        if (!reservation) continue;
+        const { receivedAt: originalReceipt, inserted } = reservation;
+        const id = await lineCommandWorkflowId(event.webhookEventId);
+        const replyContext = { ...context, replyGroupId: event.source.groupId };
+        try {
+          await env.LINE_COMMAND_WORKFLOW.createBatch([{ id, params: {
+            event, receivedAt: originalReceipt, context: replyContext, directDispatchComplete: true,
+          } }]);
+        } catch {
+          await (await env.LINE_COMMAND_WORKFLOW.get(id)).status();
+        }
+        if (inserted) {
+          ctx.waitUntil(replyDispatchComplete(env, event, originalReceipt, replyContext, "webhook")
+            .catch(error => console.error("Direct Dispatch completion interrupted", error)));
+        }
+        continue;
+      }
       const parsed = event.type === "message" ? parseLineCommand(event.message.text) : null;
       if (!parsed?.ok || (parsed.command.type !== "docs" && parsed.command.type !== "upload")) {
         ordinary.push(event);
@@ -273,13 +293,14 @@ export async function createWebhookDeps(
   env: Env,
   requestId?: string,
   context?: OperationContext,
+  providerFetch: typeof fetch = fetchForLineCommand,
 ): Promise<WebhookDeps> {
   context ??= await captureOperationContext(env, null);
   const operationContext = context;
   const config = context.settings.config;
   const clock = { now: () => new Date() };
   const ids = { next: () => crypto.randomUUID() };
-  const fetcher = productFieldFetch(fetchForLineCommand,config);
+  const fetcher = productFieldFetch(providerFetch,config);
   const line = createLineClient({
     channelAccessToken: env.LINE_CHANNEL_ACCESS_TOKEN,
     fetch: fetcher,

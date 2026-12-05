@@ -12,6 +12,7 @@ export interface Env {
     event: import("./line/types").LineIngressEvent;
     receivedAt?: string;
     directMessengerQuote?: boolean;
+    directDispatchComplete?: boolean;
     context?: import("./settings/schema").OperationContext;
   }>;
   LINE_MUTATION_FOLLOWUP_WORKFLOW: Workflow<

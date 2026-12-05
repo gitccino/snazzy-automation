@@ -299,7 +299,7 @@ it("expires recovered preparations using their original receipt", async () => {
   const f = await fixture(),
     repo = createLineReplyRepository(f.env.DB, { now: () => new Date() });
   const receivedAt = new Date(Date.now() - 60_000).toISOString();
-  await repo.prepareDirectQuote({
+  await repo.prepareStandaloneReply({
     eventId: f.id,
     groupId: "CtestGroup",
     workflowId: "direct-quote:" + f.id,

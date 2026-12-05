@@ -52,7 +52,7 @@ export async function replyMessengerQuote(
     receivedAt,
     messages: renderCommandReply(failureReply, deps.publicBaseUrl),
   };
-  const originalReceipt = await repo.prepareDirectQuote(input);
+  const originalReceipt = (await repo.prepareStandaloneReply(input))?.receivedAt;
   if (!originalReceipt || !fresh(originalReceipt)) return;
   let reply: CommandReply;
   try {
@@ -74,7 +74,7 @@ export async function replyMessengerQuote(
       })();
   if (!allowed || !fresh(originalReceipt)) return;
   if (
-    !(await repo.beginDirectQuote({
+    !(await repo.beginStandaloneReply({
       ...input,
       receivedAt: originalReceipt,
       messages,

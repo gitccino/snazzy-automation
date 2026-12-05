@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { handleLineRoute, createWebhookDeps } from "../../src/routes/line";
+import { LineCommandWorkflow } from "../../src/line/command-workflow";
 import { createDispatchStore } from "../../src/messenger/dispatch-store";
 import { prepareMessengerReply } from "../../src/messenger/line";
 import { createMessengerRepository } from "../../src/messenger/repository";
 import { captureOperationContext } from "../../src/settings/runtime";
 import { createTestEnv, testEnv } from "../helpers/env";
 import type { Env } from "../../src/env";
-import type { LineIngressEvent, LineTextEvent } from "../../src/line/types";
+import type { LineIngressEvent, LinePostbackEvent, LineTextEvent } from "../../src/line/types";
 import type { OperationContext } from "../../src/settings/schema";
 import { delivery } from "../messenger/fixtures";
 const staff = "U" + "a".repeat(32);
@@ -17,8 +18,8 @@ beforeEach(async () => {
   await db.prepare("DELETE FROM dispatch_ingress").run();
   await db.prepare("UPDATE dispatch_meta SET active=1 WHERE id=1").run();
 });
-afterEach(() => vi.restoreAllMocks());
-type Queued = { id: string; params: { event: LineIngressEvent; receivedAt: string; context: OperationContext } };
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+type Queued = { id: string; params: { event: LineIngressEvent; receivedAt: string; context: OperationContext; directDispatchComplete?: boolean } };
 function fixture() {
   const config = JSON.parse(createTestEnv().APP_CONFIG_JSON);
   config.AIRTABLE_MESSENGER_DELIVERIES_TABLE_ID = "tblMess";
@@ -131,25 +132,106 @@ it("honors legacy source quote identity from imported D1 rows without Airtable d
   expect(f.providers.mock.calls.some(call=>String(call[0]).endsWith("/message/reply"))).toBe(true);
   expect(f.providers.mock.calls.every(call=>!String(call[0]).includes("api.airtable.com"))).toBe(true);
 });
-it("keeps completion permission checks and atomically quick-completes a current D1 job", async () => {
+async function completionFixture() {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-11-14T01:00:00Z"));
   const f = fixture();
-  await f.route(f.event("/mess A-2 แมสเลย\nprivate original")); await f.run();
-  await f.route(f.event("/mess-overview")); await f.run();
-  const jobs = (await store.board("2026-11-14",["CtestGroup"])).jobs;
-  const job = jobs[0];
+  await f.route(f.event("/mess A-2 แมสเลย"));
+  await f.run();
+  await f.route(f.event("/mess-overview"));
+  await f.run();
+  const [job] = (await store.board("2026-11-14", ["CtestGroup"])).jobs;
   if (!job) throw new Error("missing_job");
-  const bindings = await db.prepare("SELECT token,binding_json FROM messenger_action_tokens").all<{token:string;binding_json:string}>();
-  const completion = bindings.results.find(b=>JSON.parse(b.binding_json).deliveryId===job.id && JSON.parse(b.binding_json).kind==="complete");
-  if (!completion) throw new Error("missing_completion_action");
-  const action = (userId = staff): LineIngressEvent => ({type:"postback",webhookEventId:crypto.randomUUID(),replyToken:"reply",source:{type:"group",groupId:"CtestGroup",userId},postback:{data:`messenger=complete&token=${completion.token}`}});
-  await f.route(action("U"+"b".repeat(32)));
-  expect(await f.run()).toMatchObject({kind:"text",text:expect.stringContaining("ไม่มีสิทธิ์")});
-  expect((await store.detail(job.id,["CtestGroup"]))?.stage).toBe("waiting");
-  await f.route(action()); await f.run();
-  expect((await store.detail(job.id,["CtestGroup"]))?.stage).toBe("sent");
-  const finished = await db.prepare("SELECT completed_by_user_id,version FROM dispatch_jobs WHERE id=?").bind(job.id).first();
-  expect(finished).toEqual({completed_by_user_id:staff,version:2});
-  await f.route(action()); await f.run();
-  expect(await db.prepare("SELECT completed_by_user_id,version FROM dispatch_jobs WHERE id=?").bind(job.id).first()).toEqual(finished);
-  expect(f.providers.mock.calls.every(call=>!String(call[0]).includes("tblMess"))).toBe(true);
+  const binding = await db.prepare(`SELECT token FROM messenger_action_tokens
+    WHERE json_extract(binding_json, '$.deliveryId')=? AND json_extract(binding_json, '$.kind')='complete'`)
+    .bind(job.id).first<{ token: string }>();
+  if (!binding) throw new Error("missing_completion_action");
+  f.providers.mockClear();
+  const action = (userId = staff): LinePostbackEvent => ({
+    type: "postback", webhookEventId: crypto.randomUUID(), replyToken: "reply",
+    source: { type: "group", groupId: "CtestGroup", userId },
+    postback: { data: `messenger=complete&token=${binding.token}` },
+  });
+  const details = () => store.detail(job.id, ["CtestGroup"]);
+  const replies = () => f.providers.mock.calls.filter(([url]) => String(url).endsWith("/message/reply"));
+  const airtableCalls = () => f.providers.mock.calls.filter(([url]) => String(url).includes("api.airtable.com"));
+  async function recover(event: LinePostbackEvent) {
+    const recovery = f.queued.find(item => item.params.event.webhookEventId === event.webhookEventId);
+    if (!recovery?.params.directDispatchComplete) throw new Error("missing_recovery_handoff");
+    const step = {
+      async sleepUntil(_name: string, at: Date) { vi.setSystemTime(at); },
+      async do<T>(_name: string, _options: unknown, callback: () => Promise<T>) { return callback(); },
+    };
+    await Reflect.apply(LineCommandWorkflow.prototype.run, { env: f.environment }, [
+      { instanceId: recovery.id, payload: recovery.params }, step,
+    ]);
+  }
+  return { ...f, action, details, replies, airtableCalls, recover };
+}
+
+it("completes a Dispatch job before recovery and sends one reply across webhook redelivery", async () => {
+  const f = await completionFixture();
+  await f.route(f.action("U" + "b".repeat(32)));
+  expect(await f.details()).toMatchObject({ stage: "waiting", version: 1 });
+  expect(f.replies()).toHaveLength(1);
+  f.providers.mockClear();
+  const event = f.action();
+  expect((await f.route(event)).status).toBe(200);
+  expect(await f.details()).toMatchObject({ stage: "sent", version: 2 });
+  expect(f.replies()).toHaveLength(1);
+  await f.route(event);
+  await f.recover(event);
+  expect(await f.details()).toMatchObject({ stage: "sent", version: 2 });
+  expect(f.replies()).toHaveLength(1);
+  expect(f.airtableCalls()).toHaveLength(0);
+});
+
+it("recovers a Dispatch completion after the webhook attempt fails before writing the job", async () => {
+  const f = await completionFixture();
+  const event = f.action();
+  f.providers.mockRejectedValueOnce(new Error("profile unavailable"));
+  expect((await f.route(event)).status).toBe(200);
+  expect(await f.details()).toMatchObject({ stage: "waiting", version: 1 });
+  expect(f.replies()).toHaveLength(0);
+  await f.recover(event);
+  expect(await f.details()).toMatchObject({ stage: "sent", version: 2 });
+  expect(f.replies()).toHaveLength(1);
+  expect(f.airtableCalls()).toHaveLength(0);
+});
+
+it("keeps the ordinary Workflow when Dispatch is off and never recovers into Airtable", async () => {
+  const f = await completionFixture();
+  const pending = f.action();
+  f.providers.mockRejectedValueOnce(new Error("profile unavailable"));
+  await f.route(pending);
+  await db.prepare("UPDATE dispatch_meta SET active=0 WHERE id=1").run();
+  await f.recover(pending);
+  const legacy = f.action();
+  expect((await f.route(legacy)).status).toBe(200);
+  expect(f.queued.find(item => item.params.event.webhookEventId === legacy.webhookEventId)?.params)
+    .not.toHaveProperty("directDispatchComplete");
+  expect(f.replies()).toHaveLength(0);
+  expect(f.airtableCalls()).toHaveLength(0);
+});
+
+it("requires durable recovery before completing and never repeats an ambiguous LINE send", async () => {
+  const f = await completionFixture();
+  const first = f.action();
+  vi.mocked(f.environment.LINE_COMMAND_WORKFLOW.createBatch).mockRejectedValueOnce(new Error("handoff failed"));
+  vi.mocked(f.environment.LINE_COMMAND_WORKFLOW.get).mockRejectedValueOnce(new Error("workflow missing"));
+  expect((await f.route(first)).status).toBe(503);
+  expect(await f.details()).toMatchObject({ stage: "waiting", version: 1 });
+
+  const fetcher = f.providers.getMockImplementation();
+  f.providers.mockImplementation(async (url, init) => {
+    if (String(url).endsWith("/message/reply")) throw new Error("reply receipt lost");
+    if (!fetcher) throw new Error("missing_provider_fixture");
+    return fetcher(url, init);
+  });
+  expect((await f.route(first)).status).toBe(200);
+  await f.recover(first);
+  expect(await f.details()).toMatchObject({ stage: "sent", version: 2 });
+  await f.route(first);
+  expect(f.replies()).toHaveLength(1);
+  expect(f.airtableCalls()).toHaveLength(0);
 });
