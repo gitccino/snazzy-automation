@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { helpCard } from "../../src/line/help-card";
 import {
   alreadyOutText,
   helpText,
@@ -18,6 +19,15 @@ describe("LINE Thai messages", () => {
       soldAt: null,
       soldBy: null,
     })).toContain("ไม่พบข้อมูลเดิม");
+  });
+
+  it("shows the short messenger description and keeps the overview alias out of help", () => {
+    const card = helpCard("https://example.com");
+    expect(card.text.split("\n")).toContain("/mess: บันทึกแมส");
+    expect(helpText().split("\n")).toContain("/mess (บันทึกแมส)");
+    expect(card.text).toContain("/mess-overview");
+    expect(JSON.stringify(card)).not.toContain("/book");
+    expect(helpText()).not.toContain("/book");
   });
 
   it("gives operators an accepted sold-out command example", () => {

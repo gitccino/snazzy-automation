@@ -116,3 +116,28 @@ it("escapes formula literals and accepts manual Done without completion metadata
     completedByName: null,
   });
 });
+
+it("lists allowed groups across dates with paginated scope and per-group/day uniqueness", async () => {
+  const other = { ...delivery, id: "d2", recordId: "r2", sourceGroupId: "C2" };
+  const future = { ...delivery, id: "d3", recordId: "r3", scheduledAt: "2026-11-15T02:00:00Z" };
+  const fetcher = vi.fn().mockResolvedValueOnce(Response.json({records:[record(),record(other)],offset:"next"})).mockResolvedValueOnce(Response.json({records:[record(future)]}));
+  const api = createMessengerAirtable({connection,token:"s",fetch:fetcher});
+  expect(await api.listOverview(["C1", "C2"], "2026-11-14")).toHaveLength(3);
+  const formula = new URL(String(fetcher.mock.calls[0]![0])).searchParams.get("filterByFormula")!;
+  expect(formula).toContain("OR({Source Group ID}='C1',{Source Group ID}='C2')");
+  expect(formula).toContain("{Status}='Pending'");
+  expect(formula).toContain("2026-11-15T00:00:00+07:00");
+});
+it.each([
+  {...delivery,sourceGroupId:"removed"},
+  {...delivery,status:"Done" as const,scheduledAt:"2026-11-15T02:00:00Z"},
+])("rejects overview rows outside the requested scope", async d => {
+  const api = createMessengerAirtable({connection,token:"s",fetch:async()=>Response.json({records:[record(d)]})});
+  await expect(api.listOverview(["C1"],"2026-11-14")).rejects.toThrow("scope");
+});
+it("rejects duplicate identities and duplicate product/group/day combinations", async () => {
+  for(const d of [{...delivery,recordId:"r2"},{...delivery,id:"other",recordId:"r2"}]) {
+    const api=createMessengerAirtable({connection,token:"s",fetch:async()=>Response.json({records:[record(),record(d)]})});
+    await expect(api.listOverview(["C1"],"2026-11-14")).rejects.toThrow("Duplicate");
+  }
+});

@@ -1,3 +1,4 @@
+import { messengerCommandName } from "../messenger/parser";
 import { parseLineCommand } from "./parser";
 import type { MessengerInput } from "../messenger/types";
 import { z } from "zod";
@@ -165,7 +166,7 @@ export function parseLineIngressEvents(value:unknown):LineIngressEvent[] {
       const e=supported.data;
       if(e.type==='postback')return [e];
       const parsed=parseLineCommand(e.message.text);
-      if(parsed.ok || parsed.code!=='unknown_command' || /^\/mess(?:-overview)?(?:\s|$)/.test(e.message.text.trim()))return [e];
+      if(parsed.ok || parsed.code!=='unknown_command' || messengerCommandName(e.message.text) !== null)return [e];
     }
     const parsed=messageSchema.safeParse(raw);
     if(!parsed.success)return [];

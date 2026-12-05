@@ -7,6 +7,7 @@ import {
 } from "../../src/messenger/service";
 import { createMessengerRepository } from "../../src/messenger/repository";
 import type { Delivery, MessengerDeps } from "../../src/messenger/types";
+import { bangkokDay } from "../../src/messenger/parser";
 import { connection, delivery, input } from "./fixtures";
 beforeEach(async () => {
   const db = (env as unknown as { DB: D1Database }).DB;
@@ -31,6 +32,7 @@ export function setup(initial: Delivery[] = []) {
       structuredClone(rows.find((d) => d.recordId === r) ?? null),
     ),
     list: vi.fn(async () => structuredClone(rows)),
+    listOverview: vi.fn(async (groups: string[], day: string) => structuredClone(rows.filter(d => groups.includes(d.sourceGroupId) && (bangkokDay(Date.parse(d.scheduledAt)) === day || d.status === "Pending")))),
     create: vi.fn(async (d: typeof input) => {
       const row = {
         ...d,
@@ -200,7 +202,7 @@ it("quotes only the bound source task and notices missing quote tokens", async (
   if (v.kind !== "overview") throw new Error();
   const action = {
     kind: "quote" as const,
-    token: v.overview.actions[delivery.id]!.quote,
+    token: v.overview.actions[delivery.id]!.quote!,
   };
   expect(
     await handleMessengerAction(
@@ -241,7 +243,7 @@ it("reports a confirmed save even when overview refresh fails", async () => {
   const { deps, api } = setup([delivery]);
   const view = await getOverview("2026-11-14", 1, "C1", deps);
   if (view.kind !== "overview") throw new Error();
-  api.list.mockRejectedValue(new Error("offline"));
+  api.listOverview.mockRejectedValue(new Error("offline"));
   expect(
     await handleMessengerAction(
       {
@@ -454,13 +456,13 @@ it("refreshes today after completing a task from an older card", async () => {
   const v = await getOverview("2026-11-14", 1, "C1", deps);
   if (v.kind !== "overview") throw new Error();
   deps.clock.now = () => new Date("2026-11-15T01:00:00Z");
-  api.list.mockResolvedValue([]);
+  api.listOverview.mockResolvedValue([]);
   await handleMessengerAction(
     { kind: "complete", token: v.overview.actions[delivery.id]!.complete! },
     { groupId: "C1", userId: "book" },
     deps,
   );
-  expect(api.list).toHaveBeenLastCalledWith("C1", "2026-11-15");
+  expect(api.listOverview).toHaveBeenLastCalledWith(["C1"], "2026-11-15");
 });
 
 async function completionAction(deps: MessengerDeps) {
@@ -551,3 +553,87 @@ it.each([false, true])(
     expect(api.complete).toHaveBeenCalledTimes(1);
   },
 );
+
+it("shares today's Done/Pending and other dates' Pending in timeline order without cross-chat quote tokens", async () => {
+  const mk = (id: string, day: string, sourceGroupId = "C2", status: Delivery["status"] = "Pending") => ({...delivery,id,recordId:id,productId:`A-${id.slice(1)}`,sourceGroupId,status,scheduledAt:`${day}T02:00:00Z`});
+  const {deps,policy} = setup([mk("d9","2026-11-16"),mk("d8","2026-11-12"),mk("d3","2026-11-14","C2","Done"),mk("d2","2026-11-14","C1"),mk("d7","2026-11-13"),mk("d6","2026-11-15"),mk("d5","2026-11-13","C2","Done"),mk("d4","2026-11-14","removed")]);
+  policy.allowedGroupIds.push("C2");
+  const view = await getOverview("2026-11-14",1,"C1",deps);
+  expect(view).toMatchObject({kind:"overview",overview:{total:6,todayTotal:2,done:1,items:[{id:"d2"},{id:"d3"},{id:"d7"},{id:"d8"},{id:"d6"}]}});
+  if(view.kind!=="overview") throw Error();
+  expect(view.overview.actions.d3!.quote).toBeNull();
+  expect(view.overview.actions.d2!.quote).toBeTruthy();
+  const stored = await deps.repo.getAction(view.overview.actions.d7!.complete!);
+  expect(stored).toMatchObject({groupId:"C1",sourceGroupId:"C2",scheduledDay:"2026-11-13",day:"2026-11-14"});
+});
+it("uses one completion dispatch for distinct viewing-chat tokens and redelivery", async () => {
+  const {deps,api,policy}=setup([delivery]); policy.allowedGroupIds.push("C2");
+  const a=await getOverview("2026-11-14",1,"C1",deps), b=await getOverview("2026-11-14",1,"C2",deps);
+  if(a.kind!=="overview"||b.kind!=="overview") throw Error();
+  const action={kind:"complete" as const,token:b.overview.actions[delivery.id]!.complete!};
+  await handleMessengerAction(action,{groupId:"C1",userId:"book"},deps);
+  expect(api.complete).not.toHaveBeenCalled();
+  await Promise.all([handleMessengerAction(action,{groupId:"C2",userId:"book"},deps),handleMessengerAction({kind:"complete",token:a.overview.actions[delivery.id]!.complete!},book,deps)]);
+  await handleMessengerAction(action,{groupId:"C2",userId:"book"},deps);
+  expect(api.complete).toHaveBeenCalledTimes(1);
+  expect(b.overview.actions[delivery.id]!.quote).toBeNull();
+});
+it("blocks a forged cross-chat quote binding before delivering a quote token", async()=>{
+  const {deps,policy}=setup([delivery]); policy.allowedGroupIds.push("C2");
+  await deps.repo.putAction({token:"forged",kind:"quote",deliveryId:delivery.id,recordId:delivery.recordId,groupId:"C2",sourceGroupId:"C1",scheduledDay:"2026-11-14",day:"2026-11-14",page:1,connection});
+  expect(await handleMessengerAction({kind:"quote",token:"forged"},{groupId:"C2",userId:"staff"},deps)).toMatchObject({kind:"text"});
+});
+it.each(["source", "viewer", "identity", "day"])("revalidates %s immediately before cross-group write",async change=>{
+  const {deps,policy,api,rows}=setup([delivery]); policy.allowedGroupIds.push("C2");
+  const view=await getOverview("2026-11-14",1,"C2",deps); if(view.kind!=="overview")throw Error();
+  deps.profile=async()=>{
+    if(change==="source") policy.allowedGroupIds=["C2"];
+    if(change==="viewer") policy.allowedGroupIds=["C1"];
+    if(change==="identity")rows[0]!.id="changed";
+    if(change==="day")rows[0]!.scheduledAt="2026-11-15T02:00:00Z";
+    return {displayName:"Book"};
+  };
+  await handleMessengerAction({kind:"complete",token:view.overview.actions[delivery.id]!.complete!},{groupId:"C2",userId:"book"},deps);
+  expect(api.complete).not.toHaveBeenCalled();
+});
+it("clamps completion refresh when an older Pending row was the last row on page two",async()=>{
+  const rows=Array.from({length:6},(_,i)=>({...delivery,id:`d${i}`,recordId:`r${i}`,productId:`A-${i+1}`,scheduledAt:"2026-11-13T02:00:00Z"}));
+  const {deps,api}=setup(rows);
+  const view=await getOverview("2026-11-14",2,"C1",deps);if(view.kind!=="overview")throw Error();
+  const result=await handleMessengerAction({kind:"complete",token:view.overview.actions.d5!.complete!},book,deps);
+  expect(result).toMatchObject({kind:"overview",overview:{page:1,total:5}});
+  expect(api.complete).toHaveBeenCalledTimes(1);
+});
+it("keeps legacy same-chat bindings actionable",async()=>{
+  const {deps,api}=setup([delivery]);
+  await deps.repo.putAction({token:"legacy",kind:"complete",deliveryId:delivery.id,recordId:delivery.recordId,groupId:"C1",day:"2026-11-14",page:1,connection});
+  await handleMessengerAction({kind:"complete",token:"legacy"},book,deps);
+  expect(api.complete).toHaveBeenCalledTimes(1);
+});
+
+it("bounds group-name resolution to three visible groups and tolerates failures",async()=>{
+  const {deps,policy}=setup(Array.from({length:6},(_,i)=>({...delivery,id:`d${i}`,recordId:`r${i}`,productId:`A-${i+1}`,sourceGroupId:`C${i+1}`})));
+  policy.allowedGroupIds=Array.from({length:6},(_,i)=>`C${i+1}`);
+  const lookup=vi.fn(async(g:string)=>{if(g==="C2")throw Error("unavailable");return `ทีม ${g}`;});deps.groupName=lookup;
+  const result=await getOverview("2026-11-14",1,"C1",deps);
+  expect(lookup.mock.calls.map(([g])=>g)).toEqual(["C1","C2","C3"]);
+  expect(result).toMatchObject({kind:"overview",overview:{groupNames:{C1:"ทีม C1",C3:"ทีม C3"}}});
+});
+it("rejects out-of-scope provider responses before producing any action tokens",async()=>{
+  const {deps,api}=setup();api.listOverview.mockResolvedValue([{...delivery,sourceGroupId:"removed"}]);
+  await expect(getOverview("2026-11-14",1,"C1",deps)).rejects.toThrow("scope");
+});
+it("rejects missing pages for commands while empty overview stays on page one",async()=>{
+  const {deps}=setup();
+  expect(await getOverview("2026-11-14",2,"C1",deps)).toMatchObject({kind:"text"});
+  expect(await getOverview("2026-11-14",1,"C1",deps)).toMatchObject({kind:"overview",overview:{total:0,items:[]}});
+});
+it("preserves write uncertainty across new tokens from another viewing chat",async()=>{
+  const {deps,api,policy}=setup([delivery]);policy.allowedGroupIds.push("C2");
+  const a=await getOverview("2026-11-14",1,"C1",deps);if(a.kind!=="overview")throw Error();
+  api.complete.mockRejectedValue(new Error("ambiguous timeout"));
+  await handleMessengerAction({kind:"complete",token:a.overview.actions[delivery.id]!.complete!},book,deps);
+  const b=await getOverview("2026-11-14",1,"C2",deps);if(b.kind!=="overview")throw Error();
+  expect(await handleMessengerAction({kind:"complete",token:b.overview.actions[delivery.id]!.complete!},{groupId:"C2",userId:"book"},deps)).toMatchObject({kind:"text",text:expect.stringContaining("ยังยืนยัน")});
+  expect(api.complete).toHaveBeenCalledTimes(1);
+});
