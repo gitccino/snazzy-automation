@@ -1,6 +1,6 @@
 # Configure `/search` iCloud albums
 
-The registry starts empty. Deployment alone does not identify the twenty historical albums. Verify their **date added** ranges against historical Airtable `Upload Date` semantics first. Photo capture dates are insufficient. A link is optional; names alone work. The button says `เปิดบน iCloud.com` and opens the website. The legacy-link staging test opened the browser; the newer mock-album link opened Photos on the user’s iPhone. A native handoff is not guaranteed across links and devices. Album names appear in black, right-aligned beneath the upload date, without a separate album heading.
+The registry starts empty. Deployment alone does not identify the twenty historical albums. Verify their **date added** ranges against historical Airtable `Upload Date` semantics first. Photo capture dates are insufficient. A link is optional; names alone work. Search cards temporarily hide iCloud website buttons while direct album opening is evaluated. Album names appear in black, right-aligned beneath the upload date, without a separate album heading.
 
 ## Registry
 
@@ -47,4 +47,4 @@ Mock albums can be registered by exact source ID with both dates null. This prev
 
 ## Default external browser behavior
 
-Following the successful `/search` trial, all newly generated cards add LINE’s `openExternalBrowser=1` option to Airtable, Google Docs and iCloud button URLs, preserving existing query parameters and album fragments. The registry retains the original canonical URL; do not add the option to saved album links. Postback and confirmation actions remain unchanged. Older already-sent cards retain their original URLs; the deployment does not rewrite queued results or delivery evidence. iOS may still hand supported album links to Photos; the option requests leaving LINE’s in-app browser.
+Following the successful `/search` trial, all newly generated cards add LINE’s `openExternalBrowser=1` option to Airtable and Google Docs button URLs, preserving existing query parameters and fragments. The registry retains the original canonical URL; do not add the option to saved album links. Postback and confirmation actions remain unchanged. Older already-sent cards retain their original URLs; the deployment does not rewrite queued results or delivery evidence. The option requests leaving LINE’s in-app browser.
