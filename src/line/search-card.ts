@@ -63,10 +63,6 @@ function productCard(
   const albumNote = album?.status === "found"
     ? album.albums.length === 2 ? "สินค้านี้อาจอยู่ในอัลบั้มใดอัลบั้มหนึ่ง" : null
     : albumText;
-  const albumButtons = album?.status === "found" ? album.albums.map((a,index)=>a.url ? ({
-    type: "button", style: "secondary", height: "sm",
-    action: {type: "uri", label: album.albums.length === 1 ? "เปิดบน iCloud.com" : `เปิดบน iCloud.com ${index+1}`, uri: externalBrowserUri(a.url)},
-  }) : null).filter(Boolean) : [];
   return {
     kind: "flex",
     text: albumText ? `${text}\n${albumText}`.slice(0,400).replace(/[\uD800-\uDBFF]$/, "") : text,
@@ -116,16 +112,12 @@ function productCard(
           ...(albumNote ? [{type: "text", text: albumNote, color: muted, size: "sm", wrap: true, margin: "lg"}] : []),
         ],
       },
-      ...(product.airtableUrl || albumButtons.length ? { footer: {
+      ...(product.airtableUrl ? { footer: {
         type: "box", layout: "vertical", paddingAll: "16px", paddingTop: "0px", backgroundColor: background,
-        ...(albumButtons.length ? {spacing: "sm"} : {}),
-        contents: [
-          ...(product.airtableUrl ? [{
-            type: "button", style: "primary", color: ink, height: "sm",
-            action: { type: "uri", label: "เปิดใน Airtable", uri: externalBrowserUri(product.airtableUrl) },
-          }] : []),
-          ...albumButtons,
-        ],
+        contents: [{
+          type: "button", style: "primary", color: ink, height: "sm",
+          action: { type: "uri", label: "เปิดใน Airtable", uri: externalBrowserUri(product.airtableUrl) },
+        }],
       } } : {}),
     },
   };
