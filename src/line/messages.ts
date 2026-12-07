@@ -130,3 +130,6 @@ export const soldoutMessages = {
   invalidConfirmationPrice: "⚠️ คำยืนยันราคาไม่ถูกต้อง",
   changed: "⚠️ ข้อมูลสินค้าเปลี่ยนแล้ว ไม่ได้เขียนทับ กรุณาตรวจ Airtable",
 };
+
+export const commandProcessingFailureText =
+  "⚠️ ประมวลผลคำสั่งไม่สำเร็จ กรุณาตรวจสอบข้อมูลก่อนส่งคำสั่งซ้ำ";

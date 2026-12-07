@@ -21,6 +21,7 @@ import { isRetryable } from "../shared/errors";
 import { createLineClient } from "./client";
 import type { CommandReply } from "./soldout";
 import type { LineIngressEvent } from "./types";
+import { commandProcessingFailureText } from "./messages";
 import { prepareLineReply } from "./webhook";
 import { parseLineCommand } from "./parser";
 
@@ -203,7 +204,7 @@ export class LineCommandWorkflow extends WorkflowEntrypoint<Env, LineCommandWork
     let reply=await step.do('prepare-reply',attemptOptions,async():Promise<CommandReply|null>=>{
       if(event.type==='queue-trigger')return null;
       try { return await prepareLineReply(event,deps); }
-      catch { return {kind:'text',text:'⚠️ ประมวลผลคำสั่งไม่สำเร็จ กรุณาตรวจสอบข้อมูลก่อนส่งคำสั่งซ้ำ'}; }
+      catch { return {kind:'text',text:commandProcessingFailureText}; }
     });
     if(event.type!=='queue-trigger' && isMessengerEvent(event) && deps.messenger && !await messengerAccessAllowed(event,deps.messenger))
       reply={kind:'text',text:'⚠️ สิทธิ์หรือการตั้งค่าเปลี่ยนแล้ว กรุณาขอรายการใหม่'};
