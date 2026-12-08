@@ -18,12 +18,13 @@ export function createLineMutationRepository(db: D1Database, clock: Clock) {
       return db.prepare('SELECT workflow_id, mutation_actor, mutation_correlation_id, monitoring_state, monitor_workflow_id FROM pending_line_commands WHERE token = ?')
         .bind(token).first<{ workflow_id: string | null; mutation_actor: string | null; mutation_correlation_id: string | null; monitoring_state: string | null; monitor_workflow_id: string | null }>();
     },
-    async setOperationOwner(token: string, owner: string, actor?: string, correlationId?: string) {
+    async setOperationOwner(token: string, owner: string, actor?: string, correlationId?: string, applyEventId?: string | null) {
       const result = await db.prepare(`UPDATE pending_line_commands SET workflow_id = ?,
         mutation_actor = COALESCE(mutation_actor, ?), mutation_correlation_id = COALESCE(mutation_correlation_id, ?)
         WHERE token = ? AND status = 'applying' AND (workflow_id IS NULL OR workflow_id = ?)
+          AND (kind != 'inventory-status' OR apply_event_id = ?)
           AND NOT EXISTS (SELECT 1 FROM line_product_control WHERE product_id = pending_line_commands.product_id)`)
-        .bind(owner, actor ?? null, correlationId ?? null, token, owner).run();
+        .bind(owner, actor ?? null, correlationId ?? null, token, owner, applyEventId ?? null).run();
       if (!result.meta.changes) throw new OperationalError('line_mutation_owner_changed', 'Operation no longer owned', false);
     },
     async control(productId: string) {
@@ -54,15 +55,36 @@ export function createLineMutationRepository(db: D1Database, clock: Clock) {
         .bind(token, repair ? 1 : 0, owner, repair ? 1 : 0, owner).first();
       if (!row) throw new OperationalError('line_mutation_owner_changed', 'Operation no longer owned', false);
     },
-    async beginAttempt(input: { id: string; token: string; recordId: string; intended: SaleValues; owner: string; repair?: boolean }) {
+    async beginAttempt(input: {
+      id: string; token: string; recordId: string; intended: SaleValues; owner: string; repair?: boolean; singleWrite?: boolean;
+    }) {
       await this.assertWritable(input.token, input.owner, input.repair);
-      await db.prepare(`INSERT INTO line_mutation_attempts (id,pending_token,record_id,intended_json,started_at,intended_action_seq)
-        SELECT ?,?,?,?,?,COALESCE(MAX(a.commit_seq),0) FROM line_actions a WHERE a.product_id = (SELECT product_id FROM pending_line_commands WHERE token = ?)`)
-        .bind(input.id, input.token, input.recordId, JSON.stringify(input.intended), now(), input.token).run();
+      const result = await db.prepare(`INSERT INTO line_mutation_attempts
+        (id,pending_token,record_id,intended_json,started_at,intended_action_seq)
+        SELECT ?,?,?,?,?,(SELECT COALESCE(MAX(commit_seq),0) FROM line_actions WHERE product_id = p.product_id)
+        FROM pending_line_commands AS p
+        WHERE p.token = ? AND (? = 0 OR (
+          p.status = 'applying' AND p.workflow_id = ?
+          AND NOT EXISTS (SELECT 1 FROM line_product_control WHERE product_id = p.product_id)
+          AND NOT EXISTS (SELECT 1 FROM line_mutation_attempts
+            WHERE pending_token = p.token AND outcome IN ('unknown','acknowledged'))
+        ))`).bind(
+          input.id, input.token, input.recordId, JSON.stringify(input.intended), now(), input.token,
+          input.singleWrite ? 1 : 0, input.owner,
+        ).run();
+      if (!result.meta.changes) {
+        throw new OperationalError('line_mutation_write_in_progress', 'Airtable write is already in progress', true);
+      }
     },
     async finishAttempt(id: string, outcome: 'acknowledged' | 'rejected', category: string) {
       await db.prepare("UPDATE line_mutation_attempts SET outcome = ?, completed_at = ?, response_category = ? WHERE id = ? AND outcome = 'unknown'")
         .bind(outcome, now(), category, id).run();
+    },
+    async hasPossibleWrite(token: string) {
+      const attempt = await db.prepare(
+        "SELECT 1 FROM line_mutation_attempts WHERE pending_token = ? AND outcome IN ('unknown', 'acknowledged') LIMIT 1",
+      ).bind(token).first();
+      return attempt !== null;
     },
     async hasUnknownAttempt(token: string, legacy = true) {
       const row = await db.prepare("SELECT COUNT(*) AS total, SUM(outcome = 'unknown') AS uncertain FROM line_mutation_attempts WHERE pending_token = ?")
