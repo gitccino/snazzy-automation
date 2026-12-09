@@ -5,7 +5,6 @@ export function fakeMutationCoordinator(inventory: InventoryClient): MutationCoo
   return {
     recover: async () => ({status:'ready'}),
     recoverToken: async () => ({status:'ready'}),
-    hasPossibleWrite: async () => false,
     write: async (pending,recordId) => inventory.updateSaleValues(recordId,pending.after),
     committed: async () => {},
   };

@@ -4,8 +4,6 @@ import type { MessengerInput } from "../messenger/types";
 import { z } from "zod";
 import type { OperationContext } from "../settings/schema";
 
-import type { InventoryStatusCommand } from "./inventory-status-rules";
-
 export type ParsedCommand =
   | { type: "help" }
   | { type: "report"; reportDate?: string; page: number }
@@ -18,8 +16,7 @@ export type ParsedCommand =
   | { type: "testdocs"; caseNumber: number | null }
   | { type: "docs"; publicationDate?: string }
   | { type: "soldout"; productId: string; soldPrice: number }
-  | { type: "revert" }
-  | { type: "inventory-status"; command: InventoryStatusCommand; productId: string };
+  | { type: "revert" };
 
 export type ParseErrorCode =
   | "invalid_report_command"
@@ -59,7 +56,7 @@ export interface InventoryProduct extends SaleValues {
   modelName?: string | null;
 }
 
-export type PendingCommandKind = "soldout" | "revert" | "inventory-status";
+export type PendingCommandKind = "soldout" | "revert";
 export type PendingCommandStatus = "pending" | "applying" | "approved" | "rejected" | "expired" | "failed";
 
 export interface PendingLineCommand {
@@ -84,7 +81,7 @@ export interface ReversibleLineAction {
   pendingToken: string;
   groupId: string;
   productId: string;
-  kind: PendingCommandKind;
+  kind: "soldout" | "revert";
   before: SaleValues;
   after: SaleValues;
   actor: string;
