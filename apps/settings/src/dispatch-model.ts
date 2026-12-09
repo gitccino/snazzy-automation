@@ -56,6 +56,46 @@ export function bangkokDay(date: Date | string = new Date()): string {
 export function jobIsFuture(job: DispatchJob, day: string): boolean {
   return job.scheduledAt !== null && bangkokDay(job.scheduledAt) > day;
 }
+export function jobTimestamp(job: DispatchJob): string {
+  return job.scheduledAt ?? job.recordedAt;
+}
+type WaitingDateBucket = "today" | "yesterday" | "older";
+type WaitingDateGroup = {
+  id: WaitingDateBucket;
+  label: string;
+  jobs: DispatchJob[];
+};
+export function groupWaitingJobs(jobs: DispatchJob[], day: string): {
+  current: WaitingDateGroup[];
+  tomorrow: DispatchJob[];
+  later: DispatchJob[];
+} {
+  const previousDay = new Date(Date.parse(`${day}T12:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
+  const nextDay = new Date(Date.parse(`${day}T12:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+  const today: WaitingDateGroup = { id: "today", label: "วันนี้", jobs: [] };
+  const yesterday: WaitingDateGroup = { id: "yesterday", label: "เมื่อวาน", jobs: [] };
+  const older: WaitingDateGroup = { id: "older", label: "ค้างจากวันก่อน", jobs: [] };
+  const tomorrow: DispatchJob[] = [];
+  const later: DispatchJob[] = [];
+  for (const job of jobs) {
+    const jobDay = bangkokDay(jobTimestamp(job));
+    if (jobDay === day) today.jobs.push(job);
+    else if (jobDay === previousDay) yesterday.jobs.push(job);
+    else if (jobDay < day) older.jobs.push(job);
+    else if (jobDay === nextDay) tomorrow.push(job);
+    else later.push(job);
+  }
+  return { current: [today, yesterday, older], tomorrow, later };
+}
+export function jobDateTimeLabel(job: DispatchJob): string {
+  const value = jobTimestamp(job);
+  const date = new Intl.DateTimeFormat("th-TH", {
+    timeZone: "Asia/Bangkok",
+    day: "numeric",
+    month: "short",
+  }).format(new Date(value));
+  return `${date} · ${clockTime(value)}`;
+}
 export function clockTime(value: string): string {
   return new Intl.DateTimeFormat("en-GB", {
     timeZone: "Asia/Bangkok",

@@ -12,6 +12,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DispatchPage } from "../src/dispatch";
 import {
   bangkokDay,
+  stages,
   type DispatchJob,
   type DispatchSnapshot,
 } from "../src/dispatch-model";
@@ -156,7 +157,7 @@ it("requires a live stream signal and verified snapshot before showing interacti
     ),
   ).toBeTruthy();
   expect(
-    within(screen.getByRole("region", { name: "งานตามวันนัด" })).getByText(
+    within(screen.getByRole("region", { name: "พรุ่งนี้" })).getByText(
       "A-TEST-002",
     ),
   ).toBeTruthy();
@@ -355,20 +356,131 @@ it("uses the server Bangkok day despite device clock skew and follows midnight s
   render(<DispatchPage />);
   await connect(current);
   expect(
-    within(screen.getByRole("region", { name: "งานตามวันนัด" })).getByText(
+    within(screen.getByRole("region", { name: "พรุ่งนี้" })).getByText(
       "A-TEST-002",
     ),
   ).toBeTruthy();
   current = { ...current, day: "2040-01-02" };
   await act(async () => stream().revision(current));
   await waitFor(() =>
-    expect(screen.queryByRole("region", { name: "งานตามวันนัด" })).toBeNull(),
+    expect(screen.queryByRole("region", { name: "พรุ่งนี้" })).toBeNull(),
   );
   expect(
     within(screen.getByRole("region", { name: "รอเตรียม" })).getByText(
       "A-TEST-002",
     ),
   ).toBeTruthy();
+});
+
+it("groups waiting work by its effective Bangkok date and keeps tomorrow for planning", async () => {
+  const initial = sample();
+  const job = (id: string, recordedAt: string, scheduledAt: string | null = null): DispatchJob => ({
+    ...initial.jobs[0], id, productId: id, recordedAt, scheduledAt,
+  });
+  const snapshot: DispatchSnapshot = {
+    ...initial,
+    day: "2026-12-08",
+    jobs: [
+      job("OLDER", "2026-12-06T16:59:00Z"),
+      job("YESTERDAY", "2026-12-04T00:00:00Z", "2026-12-07T16:59:00Z"),
+      job("A-TEST-001", "2026-12-07T17:00:00Z"),
+      job("TODAY-SCHEDULED", "2026-12-04T00:00:00Z", "2026-12-08T07:00:00Z"),
+      job("TOMORROW", "2026-12-08T00:00:00Z", "2026-12-08T17:00:00Z"),
+      job("LATER", "2026-12-08T00:00:00Z", "2026-12-09T17:00:00Z"),
+      { ...job("FUTURE-PREPARING", "2026-12-08T00:00:00Z", "2026-12-08T17:00:00Z"), stage: "preparing" },
+    ],
+  };
+  const fetcher = vi.fn(async (url: string) => ok(url === "/api/dispatch"
+    ? snapshot
+    : { ...snapshot.jobs.find((value) => url.endsWith(value.id)), originalText: null }));
+  vi.stubGlobal("fetch", fetcher);
+  render(<DispatchPage />);
+  await connect(snapshot);
+
+  const waiting = screen.getByRole("region", { name: "รอเตรียม" });
+  expect(within(waiting).getAllByRole("heading", { level: 3 }).map((heading) => heading.textContent))
+    .toEqual(["วันนี้", "เมื่อวาน", "ค้างจากวันก่อน", "พรุ่งนี้"]);
+  expect(within(waiting).getAllByRole("button").map((button) => button.getAttribute("aria-label")))
+    .toEqual(["ดูรายละเอียด A-TEST-001", "ดูรายละเอียด TODAY-SCHEDULED", "ดูรายละเอียด YESTERDAY", "ดูรายละเอียด OLDER", "ดูรายละเอียด TOMORROW"]);
+  expect(within(waiting).getByRole("heading", { level: 2 }).textContent).toBe("รอเตรียม5");
+  expect(screen.getByRole("button", { name: "ดูรายละเอียด A-TEST-001" }).getAttribute("aria-keyshortcuts")).toBe("Space");
+  const tomorrow = within(waiting).getByRole("region", { name: "พรุ่งนี้" });
+  const planningCard = within(tomorrow).getByRole("button", { name: "ดูรายละเอียด TOMORROW" });
+  expect(planningCard.hasAttribute("aria-keyshortcuts")).toBe(false);
+  const scheduled = screen.getByRole("region", { name: "งานตามวันนัด" });
+  expect(within(scheduled).getAllByRole("button").map((button) => button.getAttribute("aria-label")))
+    .toEqual(["ดูรายละเอียด LATER", "ดูรายละเอียด FUTURE-PREPARING"]);
+  fireEvent.click(planningCard);
+  expect(await screen.findByRole("dialog")).toBeTruthy();
+  expect(fetcher.mock.calls.some(([url]) => url.endsWith("TOMORROW"))).toBe(true);
+});
+
+it("shows the compact effective date and accessible timestamp meaning in every stage", async () => {
+  const initial = sample();
+  const snapshot: DispatchSnapshot = {
+    ...initial,
+    day: "2026-12-08",
+    jobs: stages.flatMap((stage, index) => {
+      const base = { ...initial.jobs[0], stage, recordedAt: "2026-12-07T17:00:00Z" };
+      return [
+        { ...base, id: `recorded-${stage}`, productId: index === 0 ? "A-TEST-001" : `RECORDED-${stage}` },
+        { ...base, id: `scheduled-${stage}`, productId: `SCHEDULED-${stage}`, scheduledAt: "2026-12-08T07:00:00Z" },
+      ];
+    }),
+  };
+  vi.stubGlobal("fetch", vi.fn(async () => ok(snapshot)));
+  render(<DispatchPage />);
+  await connect(snapshot);
+  for (const job of snapshot.jobs) {
+    const description = job.scheduledAt ? "กำหนดส่ง 8 ธ.ค. · 14:00" : "บันทึกเมื่อ 8 ธ.ค. · 00:00";
+    const card = screen.getByRole("button", { name: `ดูรายละเอียด ${job.productId}`, description });
+    const time = card.querySelector("time");
+    expect(time?.getAttribute("datetime")).toBe(job.scheduledAt ?? job.recordedAt);
+    expect(time?.textContent).toBe(job.scheduledAt ? "8 ธ.ค. · 14:00" : "8 ธ.ค. · 00:00");
+  }
+});
+
+it("moves waiting date groups at the server midnight signal without changing dates or saving", async () => {
+  const initial = sample();
+  let snapshot: DispatchSnapshot = {
+    ...initial,
+    day: "2026-12-31",
+    jobs: [
+      { ...initial.jobs[0], recordedAt: "2026-12-30T17:00:00Z" },
+      { ...initial.jobs[0], id: "new-year", productId: "NEW-YEAR", recordedAt: "2026-12-01T00:00:00Z", scheduledAt: "2026-12-31T17:00:00Z" },
+    ],
+  };
+  const fetcher = vi.fn(async (_url: string, _init?: RequestInit) => ok(snapshot));
+  vi.stubGlobal("fetch", fetcher);
+  render(<DispatchPage />);
+  await connect(snapshot);
+  expect(within(screen.getByRole("region", { name: "พรุ่งนี้" })).getByText("NEW-YEAR")).toBeTruthy();
+  snapshot = { ...snapshot, day: "2027-01-01" };
+  await act(async () => stream().revision(snapshot));
+  await waitFor(() => expect(screen.queryByRole("region", { name: "พรุ่งนี้" })).toBeNull());
+  const waiting = screen.getByRole("region", { name: "รอเตรียม" });
+  expect(within(waiting).getAllByRole("heading", { level: 3 }).map((heading) => heading.textContent)).toEqual(["วันนี้", "เมื่อวาน"]);
+  expect(within(waiting).getAllByRole("button").map((button) => button.getAttribute("aria-label")))
+    .toEqual(["ดูรายละเอียด NEW-YEAR", "ดูรายละเอียด A-TEST-001"]);
+  expect(screen.getByRole("button", { name: "ดูรายละเอียด NEW-YEAR" }).querySelector("time")?.getAttribute("datetime"))
+    .toBe("2026-12-31T17:00:00Z");
+  expect(fetcher.mock.calls.every((call) => !call[1]?.method || call[1]?.method === "GET")).toBe(true);
+});
+
+it("omits empty current headings and empty copy when waiting only has tomorrow work", async () => {
+  const initial = sample();
+  const snapshot = {
+    ...initial,
+    day: "2026-12-08",
+    jobs: [{ ...initial.jobs[0], scheduledAt: "2026-12-09T07:00:00Z" }],
+  };
+  vi.stubGlobal("fetch", vi.fn(async () => ok(snapshot)));
+  render(<DispatchPage />);
+  await connect(snapshot);
+  const waiting = screen.getByRole("region", { name: "รอเตรียม" });
+  expect(within(waiting).getAllByRole("heading", { level: 3 }).map((heading) => heading.textContent)).toEqual(["พรุ่งนี้"]);
+  expect(within(waiting).queryByText("ยังไม่มีงาน")).toBeNull();
+  expect(within(waiting).getByRole("heading", { level: 2 }).textContent).toBe("รอเตรียม1");
 });
 
 it("rejects details from a previous access scope after reconnect verification", async () => {
