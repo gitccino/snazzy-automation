@@ -1,4 +1,5 @@
 import type { ParseResult } from "./types";
+import { inventoryStatusCommands, type InventoryStatusCommand } from "./inventory-status-rules";
 
 const PRICE_NUMBER = "(?:\\d{1,3}(?:,\\d{3})+|\\d+)";
 const PRICE_CURRENCY = "(?:THB|baht|บาท)";
@@ -111,6 +112,17 @@ export function parseLineCommand(input: string): ParseResult {
     if (ids.values.length === 0) return { ok: false, code: "missing_product_id" };
     if (ids.values.length > 1) return { ok: false, code: "multiple_product_ids" };
     return { ok: true, command: { type: "search", productId: ids.values[0]! } };
+  }
+
+  const statusCommand = /^\/([a-z]+)(?:\s|$)/.exec(text)?.[1];
+  if (statusCommand && Object.hasOwn(inventoryStatusCommands, statusCommand)) {
+    const ids = extractProductIds(text.slice(statusCommand.length + 1));
+    if (ids.malformed) return { ok: false, code: "invalid_product_id" };
+    if (ids.values.length === 0) return { ok: false, code: "missing_product_id" };
+    if (ids.values.length > 1) return { ok: false, code: "multiple_product_ids" };
+    return { ok: true, command: {
+      type: "inventory-status", command: statusCommand as InventoryStatusCommand, productId: ids.values[0]!,
+    } };
   }
 
   if (/^\/soldout(?:\s|$)/.test(text)) {
