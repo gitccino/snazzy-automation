@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { bangkokDay, validDay } from "./parser";
+import type { DispatchRecordsQuery } from "./dispatch-records";
 import { dispatchStages, type DispatchStage } from "./dispatch-stage";
 import type { Completion, CreateDelivery, Delivery } from "./types";
 
@@ -83,6 +84,54 @@ export function createDispatchStore(db: D1Database) {
         revision: Number(meta?.results[0]?.revision ?? 0), day,
         methods: (methods?.results ?? []).map(m => ({ id: String(m.id), label: String(m.label) })),
         jobs: (jobs?.results ?? []).map(r => boardJob(jobRowSchema.parse(r))),
+      };
+    },
+    async records(day: string, groups: string[], query: DispatchRecordsQuery) {
+      const clauses = [groups.length ? `source_group_id IN (${placeholders(groups)})` : "0"];
+      const values = [...groups];
+      if (query.search) {
+        clauses.push("instr(lower(product_id), lower(?)) > 0");
+        values.push(query.search);
+      }
+      if (query.day) {
+        clauses.push("delivery_day = ?");
+        values.push(query.day);
+      }
+      if (query.methods.length) {
+        clauses.push(`method_id IN (${placeholders(query.methods)})`);
+        values.push(...query.methods);
+      }
+      if (query.stages.length) {
+        clauses.push(`stage IN (${placeholders(query.stages)})`);
+        values.push(...query.stages);
+      }
+      const order = {
+        productId: "product_id COLLATE NOCASE",
+        methodId: "method_id",
+        stage: "stage",
+        scheduledAt: "scheduled_at",
+        claimedBy: "COALESCE(claimed_by_name, claimed_by)",
+        completedAt: "completed_at",
+        recordedAt: "registered_at",
+      }[query.sort];
+      const direction = query.direction === "asc" ? "ASC" : "DESC";
+      const where = clauses.join(" AND ");
+      const [meta, methods, count, jobs] = await db.batch<Record<string, unknown>>([
+        db.prepare("SELECT revision FROM dispatch_meta WHERE id=1"),
+        db.prepare("SELECT id,label FROM dispatch_methods ORDER BY CASE id WHEN 'messenger' THEN 0 WHEN 'jt' THEN 1 ELSE 2 END,id"),
+        db.prepare(`SELECT count(*) AS total FROM dispatch_jobs WHERE ${where}`).bind(...values),
+        db.prepare(`SELECT * FROM dispatch_jobs WHERE ${where}
+          ORDER BY ${order} ${direction} NULLS LAST, id DESC LIMIT ? OFFSET ?`)
+          .bind(...values, query.size, query.page * query.size),
+      ]);
+      return {
+        revision: Number(meta?.results[0]?.revision ?? 0), day,
+        total: Number(count?.results[0]?.total ?? 0),
+        methods: (methods?.results ?? []).map(m => ({ id: String(m.id), label: String(m.label) })),
+        jobs: (jobs?.results ?? []).map(raw => {
+          const row = jobRowSchema.parse(raw);
+          return { ...boardJob(row), completedAt: row.completed_at };
+        }),
       };
     },
     async detail(id: string, groups: string[]) {

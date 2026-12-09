@@ -22,6 +22,7 @@ export const jobSchema = z.object({
   scheduledAt: timestamp.nullable(),
   recordedAt: timestamp,
   claimedBy: z.string().nullable(),
+  completedAt: timestamp.nullable().optional(),
   version: z.number().int().nonnegative(),
 });
 export const snapshotSchema = z.object({
@@ -30,6 +31,7 @@ export const snapshotSchema = z.object({
   day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   methods: z.array(z.object({ id: z.string(), label: z.string() })),
   jobs: z.array(jobSchema),
+  total: z.number().int().nonnegative().optional(),
 });
 export const detailSchema = jobSchema.extend({
   originalText: z.string().nullable(),

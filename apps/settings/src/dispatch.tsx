@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { Dialog } from "@base-ui/react/dialog";
 import { Moon02Icon, SaveIcon, Sun01Icon } from "@hugeicons/core-free-icons";
 import {
@@ -26,8 +26,12 @@ import {
   type JobPatch,
   type Stage,
 } from "./dispatch-model";
+import { dispatchRecordsEndpoint, recordsEndpoint } from "./dispatch-records-query";
+import type { RecordsRequest } from "./components/panelo-ui/blocks/tables/two/records-table";
 import { useDispatch } from "./use-dispatch";
 import "./dispatch.css";
+
+const DispatchRecordsTable = lazy(() => import("./dispatch-records-table"));
 
 const dispatchThemeKey = "snazzy-dispatch-theme";
 
@@ -168,9 +172,21 @@ type Selection =
       scheduledAt: string;
     };
 
-export function DispatchPage() {
-  const api = useDispatch();
+export function DispatchPage({ records = false }: { records?: boolean }) {
+  const [endpoint, setEndpoint] = useState(records ? dispatchRecordsEndpoint : "/api/dispatch");
+  const requestRecords = useCallback((next: RecordsRequest) => setEndpoint(recordsEndpoint(next)), []);
+  const api = useDispatch(endpoint);
   const [theme, setTheme] = useState(getDispatchTheme);
+  useEffect(() => {
+    if (!records) return;
+    const root = document.documentElement;
+    root.dataset.paneloRecords = theme;
+    root.classList.toggle("dark", theme === "dark");
+    return () => {
+      delete root.dataset.paneloRecords;
+      root.classList.remove("dark");
+    };
+  }, [records, theme]);
   const nextTheme = theme === "dark" ? "light" : "dark";
   const themeLabel = nextTheme === "light" ? "เปลี่ยนเป็นโหมดสว่าง" : "เปลี่ยนเป็นโหมดมืด";
   const themeIcon = nextTheme === "light" ? Sun01Icon : Moon02Icon;
@@ -302,7 +318,7 @@ export function DispatchPage() {
     void openDetail(id);
   };
   return (
-    <main className="dispatch-page" data-dispatch-theme={theme}>
+    <main className={records ? "dispatch-page dispatch-records-page" : "dispatch-page"} data-dispatch-theme={theme}>
       <div
         className="dispatch-content"
         inert={!api.connected}
@@ -326,6 +342,10 @@ export function DispatchPage() {
               <h1>งานจัดส่ง</h1>
               {snapshot && <p>{dateLabel(snapshot.day)}</p>}
             </div>
+            <nav className="dispatch-view-nav" aria-label="มุมมองงานจัดส่ง">
+              <a href="/dispatch" aria-current={records ? undefined : "page"}>บอร์ด</a>
+              <a href="/dispatch/records" aria-current={records ? "page" : undefined}>รายการจัดส่ง</a>
+            </nav>
           </div>
           <span className="dispatch-live">
             <i />
@@ -337,7 +357,12 @@ export function DispatchPage() {
             {notice}
           </p>
         )}
-        {snapshot && (
+        {records && snapshot && (
+          <Suspense fallback={<p role="status">กำลังโหลดรายการจัดส่ง…</p>}>
+            <DispatchRecordsTable snapshot={snapshot} onOpen={openCard} onRequest={requestRecords} />
+          </Suspense>
+        )}
+        {!records && snapshot && (
           <>
             <Kanban
               key={snapshot.scope}

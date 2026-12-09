@@ -3,7 +3,7 @@ import type { AccessIdentity } from "./access";
 import { json } from "./api";
 
 export interface DispatchEnv {
-  DISPATCH_SERVICE: Pick<DispatchService, "board" | "revision" | "detail" | "edit">;
+  DISPATCH_SERVICE: Pick<DispatchService, "board" | "revision" | "detail" | "edit" | "records">;
   SETTINGS_ORIGIN: string;
 }
 
@@ -87,13 +87,24 @@ async function readEdit(request: Request): Promise<unknown> {
 }
 
 export async function dispatchApi(request: Request, env: DispatchEnv, identity: AccessIdentity) {
-  const path = new URL(request.url).pathname;
+  const { pathname: path, searchParams } = new URL(request.url);
   const service = env.DISPATCH_SERVICE;
   try {
     if (request.method === "GET" && path === "/api/dispatch/events")
       return revisionStream(service, identity.expiresAt);
     if (request.method === "GET" && path === "/api/dispatch")
       return result(await service.board());
+    if (request.method === "GET" && path === "/api/dispatch/records")
+      return result(await service.records({
+        search: searchParams.get("q") ?? undefined,
+        day: searchParams.get("day") ?? undefined,
+        methods: searchParams.getAll("method"),
+        stages: searchParams.getAll("stage"),
+        sort: searchParams.get("sort") ?? undefined,
+        direction: searchParams.get("direction") ?? undefined,
+        page: searchParams.get("page") ?? undefined,
+        size: searchParams.get("size") ?? undefined,
+      }));
     const match = /^\/api\/dispatch\/([A-Za-z0-9_-]{1,150})$/.exec(path);
     if (!match) return result({ ok: false, code: "not_found" });
     const id = match[1]!;
