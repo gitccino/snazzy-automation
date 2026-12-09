@@ -7,6 +7,13 @@ import {
   type InventoryClient,
 } from "./airtable-inventory";
 import { OperationalError } from "../shared/errors";
+import { isWritableInventoryStatus } from "./inventory-status-rules";
+
+function validMutationTarget(pending: Pick<PendingLineCommand, "kind" | "after">): boolean {
+  return pending.kind === "inventory-status"
+    ? isWritableInventoryStatus(pending.after.inventoryStatus)
+    : validSaleValues(pending.after);
+}
 
 export async function writeTrackedSale(
   pending: PendingLineCommand,
@@ -19,7 +26,7 @@ export async function writeTrackedSale(
     repair?: boolean;
   },
 ) {
-  if (!validSaleValues(pending.after))
+  if (!validMutationTarget(pending))
     throw new OperationalError(
       "airtable_inventory_invalid_sale_values",
       "Invalid sale values",
@@ -33,9 +40,14 @@ export async function writeTrackedSale(
     intended: pending.after,
     owner,
     repair: deps.repair,
+    ...(pending.kind === "inventory-status" && !deps.repair ? { singleWrite: true } : {}),
   });
   try {
-    await deps.inventory.updateSaleValues(recordId, pending.after);
+    if (pending.kind === "inventory-status") {
+      await deps.inventory.updateSaleValues(recordId, pending.after, "status-only");
+    } else {
+      await deps.inventory.updateSaleValues(recordId, pending.after);
+    }
   } catch (error) {
     if (error instanceof InventoryWriteRejectedError)
       await deps.mutationRepo.finishAttempt(id, "rejected", error.code);
@@ -213,8 +225,11 @@ export async function recoverAbandonedMutation(
   }
   if (
     current &&
-    validSaleValues(pending.after) &&
-    matchesSaleValues(current, pending.after)
+    validMutationTarget(pending) &&
+    (pending.kind !== "inventory-status" || await deps.mutationRepo.hasPossibleWrite(pending.token)) &&
+    (pending.kind === "inventory-status"
+      ? current.inventoryStatus === pending.after.inventoryStatus
+      : matchesSaleValues(current, pending.after))
   ) {
     const actor =
       context?.mutation_actor ??
@@ -318,12 +333,15 @@ export async function checkLateMutation(
         (intent): intent is NonNullable<typeof intent> => intent !== null,
       )
     : allIntents;
-  const late =
-    current &&
-    intents.find(
-      (old) =>
-        validSaleValues(old.after) && matchesSaleValues(current, old.after),
-    );
+  // A status-only PATCH leaves sale fields from the newer confirmed action in Airtable.
+  const latestSaleFieldsMatch = current && latest
+    && matchesSaleValues({ ...current, inventoryStatus: latest.after.inventoryStatus }, latest.after);
+  const late = current && intents.find(old => {
+    if (!validMutationTarget(old)) return false;
+    return old.kind === "inventory-status"
+      ? latestSaleFieldsMatch && current.inventoryStatus === old.after.inventoryStatus
+      : matchesSaleValues(current, old.after);
+  });
   if (
     !current ||
     (!late &&
@@ -341,6 +359,11 @@ export async function checkLateMutation(
     return { status: "unchanged" };
   }
   if (!latest || latest.commitSeq <= late.resolutionSeq) {
+    await deps.mutationRepo.release(params.productId, owner);
+    return { status: "unresolved" };
+  }
+  if (latest.kind === "inventory-status" && late.kind !== "inventory-status") {
+    // A status-only confirmation cannot authorize restoring sale metadata overwritten by a late sale.
     await deps.mutationRepo.release(params.productId, owner);
     return { status: "unresolved" };
   }
@@ -363,7 +386,8 @@ export async function checkLateMutation(
 }
 
 export interface MutationCoordinator {
-  recoverToken(token: string, groupId: string): Promise<RecoveryResult>;
+  recoverToken(token: string, groupId: string, requesterUserId?: string): Promise<RecoveryResult>;
+  hasPossibleWrite(token: string): Promise<boolean>;
   recover(productId: string, groupId: string): Promise<RecoveryResult>;
   write(
     pending: PendingLineCommand,
@@ -378,16 +402,18 @@ export function createMutationCoordinator(
   deps: RecoveryDeps,
 ): MutationCoordinator {
   return {
-    async recoverToken(token, groupId) {
+    async recoverToken(token, groupId, requesterUserId) {
       const pending = await deps.mutationRepo.operation(token);
       if (
         !pending ||
         pending.groupId !== groupId ||
+        (requesterUserId !== undefined && pending.requesterUserId !== requesterUserId) ||
         ["failed", "expired", "rejected", "approved"].includes(pending.status)
       )
         return { status: "ready" };
       return recoverAbandonedMutation(pending.productId, groupId, owner, deps);
     },
+    hasPossibleWrite: token => deps.mutationRepo.hasPossibleWrite(token),
     recover: (productId, groupId) =>
       recoverAbandonedMutation(productId, groupId, owner, deps),
     async write(pending, recordId, actor, correlationId) {
@@ -396,6 +422,7 @@ export function createMutationCoordinator(
         owner,
         actor,
         correlationId,
+        pending.applyEventId,
       );
       if (await deps.mutationRepo.hasUnknownAttempt(pending.token, false)) {
         await deps.registerFollowup({

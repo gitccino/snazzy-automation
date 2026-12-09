@@ -2,12 +2,13 @@ import { productFieldFetch, type ProductFieldMap } from '../shared/product-field
 import { z } from "zod";
 import type { Fetcher } from "../shared/http";
 import { OperationalError } from "../shared/errors";
+import { isWritableInventoryStatus } from "./inventory-status-rules";
 import type { DailySaleProduct, InventoryProduct, SaleValues } from "./types";
 
 export interface InventoryClient {
   listSalesForDay(reportDate: string): Promise<DailySaleProduct[]>;
   findByProductId(productId: string): Promise<InventoryProduct | null>;
-  updateSaleValues(recordId: string, values: SaleValues): Promise<void>;
+  updateSaleValues(recordId: string, values: SaleValues, mode?: "status-only"): Promise<void>;
 }
 
 const AirtableListSchema = z.object({
@@ -182,15 +183,18 @@ export function createInventoryClient(config: {
         airtableUrl: `https://airtable.com/${config.baseId}/${config.tableId}/${record.id}`,
       };
     },
-    async updateSaleValues(recordId, values) {
-      if (!SaleValuesSchema.safeParse(values).success) {
+    async updateSaleValues(recordId, values, mode) {
+      const valid = mode === "status-only"
+        ? isWritableInventoryStatus(values.inventoryStatus)
+        : validSaleValues(values);
+      if (!valid) {
         throw new OperationalError("airtable_inventory_invalid_sale_values", "Airtable inventory sale values validation failed", false);
       }
       const response = await config.fetch(`${baseUrl}/${recordId}`, {
         method: "PATCH",
         headers,
         body: JSON.stringify({
-          fields: {
+          fields: mode === "status-only" ? { "Inventory Status": values.inventoryStatus } : {
             "Inventory Status": values.inventoryStatus,
             "Sold Price": values.soldPrice,
             "Sold At": values.soldAt,

@@ -9,6 +9,7 @@ import type { InventoryClient } from "./airtable-inventory";
 import type { LineClient } from "./client";
 import { parseErrorText } from "./messages";
 import { parseLineCommand } from "./parser";
+import { prepareInventoryStatus, resolveInventoryStatus } from "./inventory-status";
 import { prepareRevert, resolveRevert } from "./revert";
 import { handleReadOnlyCommand, type ReadOnlyDeps } from "./search";
 import {
@@ -33,7 +34,7 @@ export interface WebhookDeps extends ReadOnlyDeps, SoldoutDeps {
 }
 
 function parsePostback(data: string): {
-  action: "soldout" | "revert";
+  action: "soldout" | "revert" | "inventory-status";
   decision: "approve" | "reject";
   token: string;
 } | null {
@@ -52,7 +53,7 @@ function parsePostback(data: string): {
   const decision = values.get("decision");
   const token = values.get("token");
   if (
-    (action !== "soldout" && action !== "revert") ||
+    (action !== "soldout" && action !== "revert" && action !== "inventory-status") ||
     (decision !== "approve" && decision !== "reject") ||
     token === null ||
     token.length === 0
@@ -94,6 +95,9 @@ export async function prepareLineReply(
       return parsed.code === "unknown_command"
         ? null
         : { kind: "text", text: parseErrorText(parsed.code) };
+    if (parsed.command.type === "inventory-status") {
+      return prepareInventoryStatus(parsed.command, await actorFor(event, deps.line), event.webhookEventId, deps);
+    }
     if (parsed.command.type !== "soldout" && parsed.command.type !== "revert") {
       const reply = await handleReadOnlyCommand(parsed.command, deps, event.webhookEventId);
       return typeof reply === "string" ? { kind: "text", text: reply } : reply;
@@ -112,6 +116,9 @@ export async function prepareLineReply(
   const postback = parsePostback(event.postback.data);
   if (postback === null) return { kind: "text", text: "คำยืนยันไม่ถูกต้อง" };
   const actor = await actorFor(event, deps.line);
+  if (postback.action === "inventory-status") {
+    return resolveInventoryStatus(postback.decision, postback.token, actor, event.webhookEventId, correlationId, deps);
+  }
   return postback.action === "soldout"
     ? resolveSoldout(
         postback.decision,
