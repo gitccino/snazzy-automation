@@ -1,6 +1,7 @@
 import { testEnv } from "../helpers/env";
 const env = testEnv();
 import { beforeEach, expect, it } from "vitest";
+import { dispatchStages } from "../../src/messenger/dispatch-stage";
 import { createDispatchStore } from "../../src/messenger/dispatch-store";
 import { input } from "./fixtures";
 const store = createDispatchStore(env.DB);
@@ -27,7 +28,7 @@ it("holds private text only in D1 and returns a privacy-minimal scoped board", a
   expect(await env.DB.prepare("SELECT * FROM dispatch_ingress").all()).toMatchObject({ results: [] });
   expect(board.revision).toBe(await store.version());
 });
-it("has one claim winner and rejects skips, replay, and changes to sent jobs", async () => {
+it("has one claim winner and protects the assignee and sent-job metadata", async () => {
   await register();
   const [a, b] = await Promise.all([
     store.edit("job", ["C1"], { version: 1, stage: "preparing" }, { id: "a", name: "Alice" }, now),
@@ -36,12 +37,39 @@ it("has one claim winner and rejects skips, replay, and changes to sent jobs", a
   expect([a, b].sort()).toEqual(["conflict", "updated"]);
   const claimed = await store.detail("job", ["C1"]);
   expect(["Alice", "Bob"]).toContain(claimed?.claimedBy);
-  expect(await store.edit("job", ["C1"], { version: 2, stage: "sent" }, { id: "b", name: "Bob" }, now)).toBe("invalid");
   expect(await store.edit("job", ["C1"], { version: 2, stage: "ready" }, { id: "b", name: "Bob" }, now)).toBe("updated");
   expect(await store.edit("job", ["C1"], { version: 3, stage: "sent" }, { id: "b", name: "Bob" }, now)).toBe("updated");
   expect((await store.detail("job", ["C1"]))?.claimedBy).toBe(claimed?.claimedBy);
   expect(await store.edit("job", ["C1"], { version: 4, methodId: "ems" }, { id: "a", name: "Alice" }, now)).toBe("invalid");
 });
+const moves = dispatchStages.flatMap((from) =>
+  dispatchStages.filter((to) => to !== from).map((to) => ({ from, to })),
+);
+
+it.each(moves)("moves directly from $from to $to", async ({ from, to }) => {
+  await register();
+  const previousActor = { id: "nok", name: "Nok" };
+  const actor = { id: "may", name: "May" };
+  await env.DB.prepare(`UPDATE dispatch_jobs SET stage=?, claimed_by=?, claimed_by_name=?,
+    completed_at=?, completed_by_user_id=?, completed_by_name=? WHERE id='job'`)
+    .bind(from, from === "waiting" ? null : previousActor.id, from === "waiting" ? null : previousActor.name,
+      from === "sent" ? now : null, from === "sent" ? previousActor.id : null, from === "sent" ? previousActor.name : null).run();
+
+  expect(await store.edit("job", ["C1"], { version: 1, stage: to }, actor, now)).toBe("updated");
+  const assignee = from === "waiting" ? actor : previousActor;
+  expect(await env.DB.prepare(`SELECT stage, claimed_by, claimed_by_name, version,
+    completed_at, completed_by_user_id, completed_by_name FROM dispatch_jobs WHERE id='job'`).first())
+    .toEqual({
+      stage: to,
+      claimed_by: to === "waiting" ? null : assignee.id,
+      claimed_by_name: to === "waiting" ? null : assignee.name,
+      version: 2,
+      completed_at: to === "sent" ? now : null,
+      completed_by_user_id: to === "sent" ? actor.id : null,
+      completed_by_name: to === "sent" ? actor.name : null,
+    });
+});
+
 it("guards group scope, activation, methods and Messenger schedules", async () => {
   await register();
   expect(await store.edit("job", ["C2"], { version: 1, stage: "preparing" }, { id: "a", name: "Alice" }, now)).toBe("not_found");

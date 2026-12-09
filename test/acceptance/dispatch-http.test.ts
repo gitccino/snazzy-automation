@@ -109,20 +109,21 @@ it("serves the live D1 board and protected job details through the staff Worker"
     expect(await (await request("/public-job")).json()).toMatchObject({
       value: { stage: "waiting", claimedBy: null, version: 3 },
     });
-    expect((await move(3, "preparing")).status).toBe(200);
-    expect((await move(4, "ready")).status).toBe(200);
-    expect((await move(5, "sent")).status).toBe(200);
+    expect((await move(3, "unknown")).status).toBe(400);
+    expect((await move(3, "waiting")).status).toBe(400);
+    expect((await move(3, "sent")).status).toBe(200);
+    expect(await (await request("/public-job")).json()).toMatchObject({
+      value: { stage: "sent", claimedBy: "dispatch.fixture", version: 4 },
+    });
     const completion = () => automation.DB.prepare(`SELECT stage, completed_at, completed_by_user_id, completed_by_name
       FROM dispatch_jobs WHERE id='public-job'`).first();
     expect(await completion()).toMatchObject({ stage: "sent", completed_by_user_id: "staff-id" });
-    expect((await move(6, "preparing")).status).toBe(400);
-    expect((await move(6, "ready")).status).toBe(200);
+    expect((await move(4, "preparing")).status).toBe(200);
     expect(await completion()).toEqual({
-      stage: "ready", completed_at: null, completed_by_user_id: null, completed_by_name: null,
+      stage: "preparing", completed_at: null, completed_by_user_id: null, completed_by_name: null,
     });
-    expect((await move(7, "preparing")).status).toBe(200);
     expect(await (await request("/public-job")).json()).toMatchObject({
-      value: { stage: "preparing", claimedBy: "dispatch.fixture", version: 8 },
+      value: { stage: "preparing", claimedBy: "dispatch.fixture", version: 5 },
     });
   } finally {
     external.mockRestore();

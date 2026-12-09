@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Dialog } from "@base-ui/react/dialog";
 import { Moon02Icon, SaveIcon, Sun01Icon } from "@hugeicons/core-free-icons";
-import { canMoveDispatchStage } from "../../../src/messenger/dispatch-stage";
 import {
   Kanban,
   KanbanBoard,
@@ -38,6 +37,18 @@ function getDispatchTheme(): "light" | "dark" {
   } catch {
     return "dark";
   }
+}
+
+function DispatchSelect(props: React.ComponentPropsWithoutRef<"select">) {
+  return (
+    <span className="dispatch-select">
+      <select {...props} />
+      <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none"
+        stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+        <path d="m6 9 6 6 6-6" />
+      </svg>
+    </span>
+  );
 }
 
 function Save01() {
@@ -331,8 +342,7 @@ export function DispatchPage() {
               value={columns}
               onValueChange={setPreviewColumns}
               restoreOnCancel
-              canPreviewItem={(column) => !!dragged && !disabled &&
-                (column === dragged.stage || canMoveDispatchStage(dragged.stage, column))}
+              canPreviewItem={() => !!dragged && !disabled}
               getItemValue={jobId}
               accessibility={{ screenReaderInstructions: { draggable: "กด Space เพื่อย้ายงาน ใช้ปุ่มลูกศรเลือกคอลัมน์ กด Space เพื่อวาง หรือ Escape เพื่อยกเลิก" } }}
               onDragStart={({ active }) => {
@@ -345,7 +355,8 @@ export function DispatchPage() {
                 if (disabled || !api.isReady() || !dragged || dragged.id !== event.active.id || snapshot.scope !== dragged.scope || snapshot.day !== dragged.day) return;
                 const target = event.over?.id;
                 if (!target || (target !== overContainer && !columns[overContainer]?.some((item) => item.id === target))) return;
-                if (overContainer !== dragged.stage && !canMoveDispatchStage(dragged.stage, overContainer)) return;
+                const destination = stages.find((stage) => stage === overContainer);
+                if (!destination) return;
                 const job = snapshot.jobs.find((value) => value.id === dragged.id);
                 if (!job || job.version !== dragged.version || job.stage !== dragged.stage || jobIsFuture(job, snapshot.day)) {
                   setNotice("งานนี้มีการเปลี่ยนแปลงแล้ว กรุณาโหลดข้อมูลล่าสุด");
@@ -358,9 +369,9 @@ export function DispatchPage() {
                     ? groupWaitingJobs(placement[stage], snapshot.day).current.flatMap((group) => group.jobs)
                     : placement[stage]).map(jobId)])),
                 });
-                if (overContainer === dragged.stage) return;
-                setPendingDrop({ ...dragged, destination: overContainer });
-                if (!await save(job, { version: dragged.version, stage: overContainer }, true)) {
+                if (destination === dragged.stage) return;
+                setPendingDrop({ ...dragged, destination });
+                if (!await save(job, { version: dragged.version, stage: destination }, true)) {
                   setBoardOrder(boardOrder);
                 }
                 setPendingDrop(null);
@@ -482,7 +493,7 @@ export function DispatchPage() {
                     <>
                       <label>
                         วิธีจัดส่ง
-                        <select
+                        <DispatchSelect
                           value={selection.methodId}
                           onChange={(event) =>
                             setSelection({
@@ -496,11 +507,11 @@ export function DispatchPage() {
                               {method.label}
                             </option>
                           ))}
-                        </select>
+                        </DispatchSelect>
                       </label>
                       <label>
                         สถานะ
-                        <select
+                        <DispatchSelect
                           value={selection.stage}
                           onChange={(event) => {
                             const value = stages.find(
@@ -510,18 +521,12 @@ export function DispatchPage() {
                               setSelection({ ...selection, stage: value });
                           }}
                         >
-                          {stages
-                            .filter(
-                              (stage) =>
-                                stage === selection.job.stage ||
-                                canMoveDispatchStage(selection.job.stage, stage),
-                            )
-                            .map((stage) => (
-                              <option key={stage} value={stage}>
-                                {stageLabels[stage]}
-                              </option>
-                            ))}
-                        </select>
+                          {stages.map((stage) => (
+                            <option key={stage} value={stage}>
+                              {stageLabels[stage]}
+                            </option>
+                          ))}
+                        </DispatchSelect>
                       </label>
                       <label className="dispatch-field-full">
                         วันและเวลานัดส่ง · กรุงเทพฯ
