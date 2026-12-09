@@ -62,7 +62,7 @@ export function useDispatch(endpoint = "/api/dispatch") {
         if (!response.ok) throw new DispatchFailure(response.status);
         const schema = endpoint === "/api/dispatch" ? snapshotSchema : recordsSnapshotSchema;
         const { value } = success(schema).parse(await response.json());
-        if (!alive || request !== generation) return;
+        if (!alive || request !== generation || endpoint !== endpointRef.current) return;
         if (
           current &&
           value.scope === current.scope &&
@@ -80,7 +80,13 @@ export function useDispatch(endpoint = "/api/dispatch") {
         setError("");
         control.current.ready =
           open && expected !== null && document.visibilityState !== "hidden";
-        if (control.current.ready) setSnapshot(value);
+        if (control.current.ready) {
+          const params = new URL(endpoint, window.location.origin).searchParams;
+          setSnapshot(endpoint === "/api/dispatch" ? value : {
+            ...value,
+            recordsWindow: { page: Number(params.get("page") ?? 0), size: Number(params.get("size") ?? 20) },
+          });
+        }
         setConnected(control.current.ready);
       } catch (cause) {
         if (!alive || request !== generation) return;

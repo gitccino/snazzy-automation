@@ -12,7 +12,9 @@ const tones: Record<DispatchJob["stage"], Tone> = {
 const formatter = new Intl.DateTimeFormat("th-TH", {
   dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Bangkok",
 });
-const format = (value: string | null | undefined) => value ? formatter.format(new Date(value)) : "—";
+const timeCell = (value: string | null | undefined) => value
+  ? <time className="whitespace-nowrap text-sm tabular-nums" dateTime={value}>{formatter.format(new Date(value))}</time>
+  : "—";
 
 export default function DispatchRecordsTable({ snapshot, onOpen, onRequest }: {
   snapshot: DispatchSnapshot;
@@ -36,20 +38,20 @@ export default function DispatchRecordsTable({ snapshot, onOpen, onRequest }: {
         sortValue: (job) => job.stage, text: (job) => stageLabels[job.stage],
         filter: { options: stages.map((id) => ({ id, label: stageLabels[id] })), value: (job) => job.stage },
         cell: (job) => <Pill tone={tones[job.stage]}>{stageLabels[job.stage]}</Pill> },
-      { id: "scheduledAt", header: "กำหนดส่ง", icon: CalendarClock, width: 162,
-        sortValue: (job) => job.scheduledAt, cell: (job) => format(job.scheduledAt) },
+      { id: "scheduledAt", header: "กำหนดส่ง", icon: CalendarClock, width: 168,
+        sortValue: (job) => job.scheduledAt, cell: (job) => timeCell(job.scheduledAt) },
       { id: "claimedBy", header: "ผู้รับงาน", icon: User, width: 142,
         sortValue: (job) => job.claimedBy, cell: (job) => <span className="truncate">{job.claimedBy ?? "—"}</span> },
-      { id: "completedAt", header: "ส่งเมื่อ", icon: CalendarClock, width: 162,
-        sortValue: (job) => job.completedAt ?? null, cell: (job) => format(job.completedAt) },
-      { id: "recordedAt", header: "บันทึกเมื่อ", icon: CalendarClock, width: 162,
-        sortValue: (job) => job.recordedAt, cell: (job) => format(job.recordedAt) },
+      { id: "completedAt", header: "ส่งเมื่อ", icon: CalendarClock, width: 168,
+        sortValue: (job) => job.completedAt ?? null, cell: (job) => timeCell(job.completedAt) },
+      { id: "recordedAt", header: "บันทึกเมื่อ", icon: CalendarClock, width: 168,
+        sortValue: (job) => job.recordedAt, cell: (job) => timeCell(job.recordedAt) },
     ];
   }, [snapshot.methods, onOpen]);
 
   return <div className="dispatch-records-frame overflow-hidden rounded-[18px] bg-card ring-1 ring-border/70">
     <RecordsTable title="รายการจัดส่ง" rows={snapshot.jobs} columns={columns} views={views}
-      exportName="dispatch-deliveries" server={{ total: snapshot.total ?? 0, onRequest }}
+      exportName="dispatch-deliveries" server={{ total: snapshot.total ?? 0, page: snapshot.recordsWindow?.page ?? 0, pageSize: snapshot.recordsWindow?.size ?? 20, onRequest }}
       onRowClick={(job, row) => {
         const button = row.querySelector<HTMLButtonElement>("[data-record-detail]");
         if (button) onOpen(button, job.id);

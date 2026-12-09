@@ -68,7 +68,7 @@ export type RecordsTableProps<T extends { id: string }> = {
     /** File name for "Export CSV". */
     exportName?: string
     className?: string
-    server?: { total: number; onRequest: (request: RecordsRequest) => void }
+    server?: { total: number; page: number; pageSize: number; onRequest: (request: RecordsRequest) => void }
 }
 
 const focusRing = 'outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background'
@@ -166,8 +166,10 @@ export function RecordsTable<T extends { id: string }>({
     }, [ordered, columns, filters, query, sort, rows, server])
 
     const total = server?.total ?? shown.length
-    const pages = Math.max(1, Math.ceil(total / pageSize))
-    const current = server ? page : Math.min(page, pages - 1)
+    const displayedPageSize = server?.pageSize ?? pageSize
+    const pages = Math.max(1, Math.ceil(total / displayedPageSize))
+    const current = server?.page ?? Math.min(page, pages - 1)
+    const changingPage = !!server && (page !== current || pageSize !== displayedPageSize)
     const visible = server ? shown : shown.slice(current * pageSize, (current + 1) * pageSize)
     const filterCount = Number(!!day) + Object.values(filters).reduce((n, list) => n + list.length, 0)
     const visibleSelected = visible.filter((r) => selected.has(r.id)).length
@@ -684,14 +686,14 @@ export function RecordsTable<T extends { id: string }>({
                                 </DropdownMenuRadioGroup>
                             </DropdownMenuContent>
                         </DropdownMenu>
-                        <nav aria-label="Pages" className="flex items-center gap-1 tabular-nums">
+                        <nav aria-label="Pages" aria-busy={changingPage} className="flex items-center gap-1 tabular-nums">
                             <span className="me-1">
-                                {visible.length ? current * pageSize + 1 : 0}–{visible.length ? Math.min(total, current * pageSize + visible.length) : 0} of {total}
+                                {visible.length ? current * displayedPageSize + 1 : 0}–{visible.length ? Math.min(total, current * displayedPageSize + visible.length) : 0} of {total}
                             </span>
-                            <button type="button" aria-label="Previous page" disabled={current === 0} onClick={() => setPage(Math.max(0, Math.min(current - 1, pages - 1)))} className={cn(iconButton, 'size-7 disabled:pointer-events-none disabled:opacity-35', focusRing)}>
+                            <button type="button" aria-label="Previous page" disabled={changingPage || current === 0} onClick={() => setPage(Math.max(0, Math.min(current - 1, pages - 1)))} className={cn(iconButton, 'size-7 disabled:pointer-events-none disabled:opacity-35', focusRing)}>
                                 <ChevronLeft className="size-4 rtl:rotate-180" aria-hidden />
                             </button>
-                            <button type="button" aria-label="Next page" disabled={current >= pages - 1} onClick={() => setPage(current + 1)} className={cn(iconButton, 'size-7 disabled:pointer-events-none disabled:opacity-35', focusRing)}>
+                            <button type="button" aria-label="Next page" disabled={changingPage || current >= pages - 1} onClick={() => setPage(current + 1)} className={cn(iconButton, 'size-7 disabled:pointer-events-none disabled:opacity-35', focusRing)}>
                                 <ChevronRight className="size-4 rtl:rotate-180" aria-hidden />
                             </button>
                         </nav>

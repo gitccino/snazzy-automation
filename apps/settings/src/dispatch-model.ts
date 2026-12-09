@@ -46,7 +46,9 @@ export const revisionSchema = snapshotSchema.pick({
   day: true,
 });
 export type DispatchJob = z.infer<typeof jobSchema>;
-export type DispatchSnapshot = z.infer<typeof snapshotSchema>;
+export type DispatchSnapshot = z.infer<typeof snapshotSchema> & {
+  recordsWindow?: { page: number; size: number };
+};
 export type DispatchDetail = z.infer<typeof detailSchema>;
 export type JobPatch = {
   version: number;
