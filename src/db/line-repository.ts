@@ -4,6 +4,13 @@ import type { PendingLineCommand, ReversibleLineAction, SaleValues } from "../li
 import type { CommandReply } from "../line/soldout";
 import { parseContext, serializeContext } from "./execution-context-repository";
 
+export async function hasProcessedLineEvent(db: D1Database, eventId: string): Promise<boolean> {
+  const row = await db.prepare(`SELECT event_id FROM line_events WHERE event_id = ?
+    UNION ALL SELECT event_id FROM line_event_replies WHERE event_id = ? LIMIT 1`)
+    .bind(eventId, eventId).first();
+  return row !== null;
+}
+
 export interface LineRepository {
   claimEvent(eventId: string, groupId: string): Promise<boolean>;
   releaseEvent(eventId: string): Promise<void>;

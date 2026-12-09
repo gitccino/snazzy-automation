@@ -21,18 +21,22 @@ import { captureOperationContext } from "../settings/runtime";
 import { readPendingContext } from "../db/execution-context-repository";
 import type { OperationContext } from "../settings/schema";
 import { createAuditLog } from "../db/audit";
-import { createLineRepository } from "../db/line-repository";
+import { createLineRepository, hasProcessedLineEvent } from "../db/line-repository";
+import { createLineReplyRepository } from "../db/line-reply-repository";
 import type { Env } from "../env";
 import { createInventoryClient } from "../line/airtable-inventory";
 import { createLineClient } from "../line/client";
+import { commandProcessingFailureText } from "../line/messages";
+import { deliverEventReply } from "../line/reply-delivery";
 import type { DocsTriggerResult, UploadTriggerResult } from "../line/search";
 import { parseLineCommand } from "../line/parser";
 import { verifyLineSignature } from "../line/signature";
 import {
   parseLineIngressEvents,
   type LineIngressEvent,
+  type LineTextEvent,
 } from "../line/types";
-import type { WebhookDeps } from "../line/webhook";
+import { prepareLineReply, type WebhookDeps } from "../line/webhook";
 import { OperationalError } from "../shared/errors";
 import {
   handleDocsTrigger,
@@ -111,9 +115,32 @@ export async function handleLineRoute(
     const accepted = events.filter((event) =>
       config.lineAllowedGroupIds.includes(event.source.groupId),
     );
+    const workflowEvents: LineIngressEvent[] = [];
+    const pendingNoticesByGroup = new Map<string, boolean>();
+    for (const event of accepted) {
+      const parsed = event.type === "message" && parseLineCommand(event.message.text);
+      if (event.type !== "message" || !parsed || !parsed.ok || parsed.command.type !== "search") {
+        workflowEvents.push(event);
+        continue;
+      }
+      const groupId = event.source.groupId;
+      const pendingNotices = pendingNoticesByGroup.get(groupId)
+        ?? await hasPendingNotices(env.DB, groupId);
+      pendingNoticesByGroup.set(groupId, pendingNotices);
+      if (pendingNotices) {
+        workflowEvents.push(event);
+        continue;
+      }
+      ctx.waitUntil(replyToSearch(env, event, receivedAt, { ...context, replyGroupId: groupId })
+        .catch(error => console.error("LINE search reply interrupted", {
+          eventId: event.webhookEventId, error,
+        })));
+    }
+    if (!workflowEvents.length) return new Response("ok");
+
     const dispatch = createDispatchStore(env.DB);
     const dispatchActive = await dispatch.ready();
-    for (const event of accepted) {
+    for (const event of workflowEvents) {
       if (dispatchActive && event.type === "message") {
         const sanitized = sanitizeMessengerEvent(event);
         const parsed = sanitized.type === "message" ? sanitized.messenger : undefined;
@@ -123,7 +150,7 @@ export async function handleLineRoute(
         }
       }
     }
-    const safe = accepted.map(event => event.type === "queue-trigger" ? event : sanitizeMessengerEvent(event));
+    const safe = workflowEvents.map(event => event.type === "queue-trigger" ? event : sanitizeMessengerEvent(event));
     const ordinary: typeof accepted = [];
     const quotes = safe.filter(isDirectMessengerQuote);
     // One shared receipt-based budget leaves time for durable handoff before
@@ -271,6 +298,51 @@ export async function handleLineRoute(
     return new Response("command persistence failed", { status: 503 });
   }
   return new Response("ok");
+}
+
+async function hasPendingNotices(db: D1Database, groupId: string): Promise<boolean> {
+  const row = await db.prepare(`SELECT
+    COALESCE((SELECT o.state = 'pending' FROM line_result_outbox o
+      WHERE o.group_id = ? AND o.state != 'accepted'
+        AND NOT EXISTS (SELECT 1 FROM line_reply_owner_dispositions d WHERE d.sequence = o.sequence)
+      ORDER BY o.sequence LIMIT 1), 0)
+    OR EXISTS (SELECT 1 FROM workflow_feedback_results WHERE group_id = ? AND materialized = 0) AS pending`)
+    .bind(groupId, groupId).first<{ pending: number }>();
+  return row?.pending === 1;
+}
+
+async function replyToSearch(
+  env: Env,
+  event: LineTextEvent,
+  receivedAt: string,
+  context: OperationContext,
+): Promise<void> {
+  if (await hasProcessedLineEvent(env.DB, event.webhookEventId)) return;
+
+  const workflowId = `direct-search:${event.webhookEventId}`;
+  const deps = await createWebhookDeps(env, workflowId, context);
+  const commandReply = await prepareLineReply(event, deps).catch(error => {
+    console.error("LINE search preparation failed", { eventId: event.webhookEventId, error });
+    return { kind: "text", text: commandProcessingFailureText } as const;
+  });
+
+  // Workflow owns queued notices. A direct search only fences its own reply.
+  await deliverEventReply({
+    eventId: event.webhookEventId,
+    groupId: event.source.groupId,
+    workflowId,
+    receivedAt,
+    replyToken: event.replyToken,
+    commandReply,
+    drainQueue: false,
+    publicBaseUrl: deps.publicBaseUrl,
+  }, {
+    repo: createLineReplyRepository(env.DB, deps.clock),
+    line: deps.line,
+    clock: deps.clock,
+    isGroupAllowed: async groupId =>
+      (await loadSettingsSnapshot(env)).config.lineAllowedGroupIds.includes(groupId),
+  });
 }
 
 export const fetchForLineCommand: typeof fetch = async (input, init) => {

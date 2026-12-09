@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import { testEnv } from "../helpers/env";
+import { createTestEnv, testEnv } from "../helpers/env";
 import {
   handleLineRoute,
   parseUploadTriggerResponse,
@@ -305,3 +305,116 @@ it("admits a new upload only after capturing its source and keeps pre-migration 
   expect(createBatch.mock.calls[0]?.[0][0].params).toMatchObject({ receivedAt: "2026-11-26T00:00:00Z" });
   expect(createBatch.mock.calls[0]?.[0][0].params.context.importSource).toBeUndefined();
 });
+
+function searchWebhook(text: string) {
+  const event = {
+    type: "message",
+    webhookEventId: crypto.randomUUID(),
+    replyToken: "search-reply-token",
+    source: { type: "group", groupId: "CtestGroup", userId: "U1" },
+    message: { type: "text", id: "search-message", text },
+  };
+  const bindings = testEnv();
+  const createBatch = vi.fn(async () => []);
+  const env = {
+    ...bindings,
+    ...createTestEnv(),
+    CONFIGURATION_MODE: "legacy" as const,
+    LINE_CHANNEL_SECRET: "secret",
+    LINE_COMMAND_WORKFLOW: {
+      createBatch,
+      create: bindings.LINE_COMMAND_WORKFLOW.create.bind(bindings.LINE_COMMAND_WORKFLOW),
+      get: bindings.LINE_COMMAND_WORKFLOW.get.bind(bindings.LINE_COMMAND_WORKFLOW),
+      deleteBatch: bindings.LINE_COMMAND_WORKFLOW.deleteBatch.bind(bindings.LINE_COMMAND_WORKFLOW),
+    },
+  };
+  const tasks: Promise<unknown>[] = [];
+  const ctx = { ...immediateContext, waitUntil(task: Promise<unknown>) { tasks.push(task); } };
+  const deliver = async (isRedelivery = false) => {
+    const body = new TextEncoder().encode(JSON.stringify({
+      events: [{ ...event, deliveryContext: { isRedelivery } }],
+    }));
+    return handleLineRoute(new Request("https://worker/line/webhook", {
+      method: "POST", headers: { "x-line-signature": await sign(body, "secret") }, body,
+    }), env, ctx);
+  };
+  return { createBatch, deliver, env, event, tasks };
+}
+
+it("acknowledges search before Airtable responds and sends once across redelivery", async () => {
+  const search = searchWebhook("/search 4821");
+  let releaseAirtable!: () => void;
+  const airtable = new Promise<void>(resolve => { releaseAirtable = resolve; });
+  const replies: string[] = [];
+  const provider = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input.toString());
+    if (url.hostname === "api.airtable.com") {
+      await airtable;
+      return Response.json({ records: [] });
+    }
+    if (url.hostname === "api.line.me" && url.pathname === "/v2/bot/message/reply") {
+      replies.push(String(init?.body));
+      return Response.json({});
+    }
+    throw new Error("Unexpected provider");
+  });
+  try {
+    expect((await search.deliver()).status).toBe(200);
+    expect((await search.deliver(true)).status).toBe(200);
+    expect(search.createBatch).not.toHaveBeenCalled();
+    expect(search.tasks).toHaveLength(2);
+    expect(replies).toHaveLength(0);
+    releaseAirtable();
+    await Promise.all(search.tasks);
+    expect(replies.map(body => JSON.parse(body))).toEqual([{
+      replyToken: search.event.replyToken,
+      messages: [{ type: "text", text: "⚠️ ไม่พบสินค้า A-4821" }],
+    }]);
+  } finally {
+    releaseAirtable();
+    await Promise.allSettled(search.tasks);
+    provider.mockRestore();
+  }
+});
+
+it("keeps a search in the Workflow when a group notice is ready to send", async () => {
+  const search = searchWebhook("/search A-4821");
+  await search.env.DB.prepare(`INSERT INTO line_result_outbox
+    (result_key, group_id, result_json, created_at) VALUES (?, ?, ?, ?)`)
+    .bind(crypto.randomUUID(), search.event.source.groupId, "{}", new Date().toISOString()).run();
+
+  expect((await search.deliver()).status).toBe(200);
+  expect(search.tasks).toHaveLength(0);
+  expect(search.createBatch).toHaveBeenCalledWith([
+    expect.objectContaining({ params: expect.objectContaining({
+      event: expect.objectContaining({ webhookEventId: search.event.webhookEventId }),
+    }) }),
+  ]);
+});
+
+it.each(["line_events", "line_event_replies"] as const)(
+  "does not resend a search already recorded in %s before the direct path",
+  async (table) => {
+    const search = searchWebhook("/search A-4821");
+    const { DB } = search.env;
+    const { webhookEventId, source } = search.event;
+    if (table === "line_events") {
+      await DB.prepare("INSERT INTO line_events (event_id, group_id, received_at) VALUES (?, ?, ?)")
+        .bind(webhookEventId, source.groupId, new Date().toISOString()).run();
+    } else {
+      await DB.prepare("INSERT INTO line_event_replies (event_id, reply_json) VALUES (?, ?)")
+        .bind(webhookEventId, JSON.stringify({ kind: "text", text: "Saved reply" })).run();
+    }
+    const provider = vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      return Response.json(url.hostname === "api.airtable.com" ? { records: [] } : {});
+    });
+    try {
+      expect((await search.deliver(true)).status).toBe(200);
+      await Promise.all(search.tasks);
+      expect(provider).not.toHaveBeenCalled();
+    } finally {
+      provider.mockRestore();
+    }
+  },
+);
