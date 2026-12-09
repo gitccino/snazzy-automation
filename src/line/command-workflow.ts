@@ -1,3 +1,4 @@
+import { hasProcessedLineEvent } from "../db/line-repository";
 import { dispatchCompleteRecoveryDelayMs, isDispatchComplete, replyDispatchComplete } from "../messenger/dispatch-complete-reply";
 import { replyMessengerQuote, isDirectMessengerQuote } from "../messenger/quote-reply";
 import { selectPendingVerification } from '../db/pending-verification';
@@ -186,7 +187,7 @@ export class LineCommandWorkflow extends WorkflowEntrypoint<Env, LineCommandWork
       await createLineReplyRepository(this.env.DB,clock).enqueueResult({resultKey,groupId:provenance.groupId,result});
       return true;
     };
-    const completed=await step.do('already-processed',()=>this.env.DB.prepare('SELECT event_id FROM line_events WHERE event_id=? UNION ALL SELECT event_id FROM line_event_replies WHERE event_id=? LIMIT 1').bind(event.webhookEventId,event.webhookEventId).first<{event_id:string}>());
+    const completed=await step.do('already-processed',()=>hasProcessedLineEvent(this.env.DB,event.webhookEventId));
     if(completed) {
       const saved = provenance && await this.env.DB.prepare(`SELECT r.reply_json FROM line_event_replies r
         JOIN line_command_ingress i ON i.event_id = r.event_id

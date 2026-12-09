@@ -391,3 +391,30 @@ it("keeps a search in the Workflow when a group notice is ready to send", async 
     }) }),
   ]);
 });
+
+it.each(["line_events", "line_event_replies"] as const)(
+  "does not resend a search already recorded in %s before the direct path",
+  async (table) => {
+    const search = searchWebhook("/search A-4821");
+    const { DB } = search.env;
+    const { webhookEventId, source } = search.event;
+    if (table === "line_events") {
+      await DB.prepare("INSERT INTO line_events (event_id, group_id, received_at) VALUES (?, ?, ?)")
+        .bind(webhookEventId, source.groupId, new Date().toISOString()).run();
+    } else {
+      await DB.prepare("INSERT INTO line_event_replies (event_id, reply_json) VALUES (?, ?)")
+        .bind(webhookEventId, JSON.stringify({ kind: "text", text: "Saved reply" })).run();
+    }
+    const provider = vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      return Response.json(url.hostname === "api.airtable.com" ? { records: [] } : {});
+    });
+    try {
+      expect((await search.deliver(true)).status).toBe(200);
+      await Promise.all(search.tasks);
+      expect(provider).not.toHaveBeenCalled();
+    } finally {
+      provider.mockRestore();
+    }
+  },
+);

@@ -21,7 +21,7 @@ import { captureOperationContext } from "../settings/runtime";
 import { readPendingContext } from "../db/execution-context-repository";
 import type { OperationContext } from "../settings/schema";
 import { createAuditLog } from "../db/audit";
-import { createLineRepository } from "../db/line-repository";
+import { createLineRepository, hasProcessedLineEvent } from "../db/line-repository";
 import { createLineReplyRepository } from "../db/line-reply-repository";
 import type { Env } from "../env";
 import { createInventoryClient } from "../line/airtable-inventory";
@@ -317,6 +317,8 @@ async function replyToSearch(
   receivedAt: string,
   context: OperationContext,
 ): Promise<void> {
+  if (await hasProcessedLineEvent(env.DB, event.webhookEventId)) return;
+
   const workflowId = `direct-search:${event.webhookEventId}`;
   const deps = await createWebhookDeps(env, workflowId, context);
   const commandReply = await prepareLineReply(event, deps).catch(error => {
