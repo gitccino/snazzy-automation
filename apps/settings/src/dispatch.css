@@ -251,6 +251,28 @@
   flex-direction: column;
   gap: 10px;
 }
+.dispatch-date-heading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0 0;
+  color: var(--dispatch-muted-foreground);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+}
+.dispatch-date-heading::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--dispatch-border);
+}
+.dispatch-planning {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 6px;
+}
 .dispatch-sortable-card[data-disabled="true"][data-dragging="false"] {
   opacity: 1;
 }

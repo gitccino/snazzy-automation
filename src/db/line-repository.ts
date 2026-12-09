@@ -18,7 +18,7 @@ export interface LineRepository {
   saveEventReply(eventId: string, reply: CommandReply, provenance?: { groupId: string; operation: string; workflowId: string; receivedAt: string }): Promise<void>;
   findPendingBySourceEvent(sourceEventId: string): Promise<PendingLineCommand | null>;
   createPending(command: PendingLineCommand): Promise<PendingLineCommand | null>;
-  claimPending(token: string, groupId: string, kind: PendingLineCommand["kind"], eventId: string, nowIso: string): Promise<PendingLineCommand | null>;
+  claimPending(token: string, groupId: string, kind: PendingLineCommand["kind"], eventId: string, nowIso: string, requesterUserId?: string): Promise<PendingLineCommand | null>;
   setPendingAfter(token: string, eventId: string, after: SaleValues): Promise<void>;
   resetPending(token: string, eventId: string): Promise<void>;
   resolvePending(token: string, eventId: string, status: "rejected" | "expired", resolverActor: string): Promise<void>;
@@ -45,7 +45,7 @@ export function parsePending(row: Record<string, unknown>): PendingLineCommand {
 
 export function parseAction(row: Record<string, unknown>): ReversibleLineAction {
   return {
-    id: String(row.id), pendingToken: String(row.pending_token), groupId: String(row.group_id), productId: String(row.product_id), kind: row.kind as "soldout" | "revert",
+    id: String(row.id), pendingToken: String(row.pending_token), groupId: String(row.group_id), productId: String(row.product_id), kind: row.kind as ReversibleLineAction["kind"],
     before: JSON.parse(String(row.before_json)) as SaleValues, after: JSON.parse(String(row.after_json)) as SaleValues,
     actor: String(row.actor), correlationId: String(row.correlation_id), createdAt: String(row.created_at),
     revertedByActionId: row.reverted_by_action_id === null ? null : String(row.reverted_by_action_id),
@@ -103,19 +103,23 @@ export function createLineRepository(db: D1Database, ids: IdGenerator, clock: Cl
       ]);
       return result!.meta.changes === 1 ? { ...command, status: "pending", applyEventId: null } : null;
     },
-    async claimPending(token, groupId, kind, eventId, nowIso) {
+    async claimPending(token, groupId, kind, eventId, nowIso, requesterUserId) {
+      const requester = requesterUserId ?? null;
       // A completed mutation may still need its reply persisted/delivered. Only
       // its original apply event can read this result; it must never reopen it.
       const completed = await db.prepare(`SELECT * FROM pending_line_commands
         WHERE token = ? AND group_id = ? AND kind = ?
-          AND status = 'approved' AND apply_event_id = ?`)
-        .bind(token, groupId, kind, eventId).first<Record<string, unknown>>();
+          AND status = 'approved' AND apply_event_id = ?
+          AND (kind != 'inventory-status' OR requester_user_id = ?)`)
+        .bind(token, groupId, kind, eventId, requester).first<Record<string, unknown>>();
       if (completed) return parsePending(completed);
       await db.prepare(`UPDATE pending_line_commands SET status = 'expired', resolved_at = ?
-        WHERE token = ? AND group_id = ? AND kind = ? AND status = 'pending' AND expires_at <= ?`)
-        .bind(nowIso, token, groupId, kind, nowIso).run();
+        WHERE token = ? AND group_id = ? AND kind = ? AND status = 'pending' AND expires_at <= ?
+          AND (kind != 'inventory-status' OR requester_user_id = ?)`)
+        .bind(nowIso, token, groupId, kind, nowIso, requester).run();
       const row = await db.prepare(`UPDATE pending_line_commands SET status = 'applying', apply_event_id = ?
         WHERE token = ? AND group_id = ? AND kind = ?
+          AND (kind != 'inventory-status' OR requester_user_id = ?)
           AND NOT EXISTS (SELECT 1 FROM line_product_control WHERE product_id = pending_line_commands.product_id)
           AND ((status = 'applying' AND apply_event_id = ?)
             OR (status = 'pending' AND expires_at > ?
@@ -125,7 +129,7 @@ export function createLineRepository(db: D1Database, ids: IdGenerator, clock: Cl
                   AND reverted_by_action_id IS NULL
                 ORDER BY created_at DESC, rowid DESC LIMIT 1
               )))) RETURNING *`)
-        .bind(eventId, token, groupId, kind, eventId, nowIso, groupId).first<Record<string, unknown>>();
+        .bind(eventId, token, groupId, kind, requester, eventId, nowIso, groupId).first<Record<string, unknown>>();
       return row ? parsePending(row) : null;
     },
     async setPendingAfter(token, eventId, after) {
@@ -133,8 +137,16 @@ export function createLineRepository(db: D1Database, ids: IdGenerator, clock: Cl
         .bind(JSON.stringify(after), token, eventId).run();
     },
     async resetPending(token, eventId) {
-      await db.prepare("UPDATE pending_line_commands SET status = 'pending', apply_event_id = NULL WHERE token = ? AND status = 'applying' AND apply_event_id = ?")
-        .bind(token, eventId).run();
+      await db.prepare(`UPDATE pending_line_commands AS p
+        SET status = 'pending', apply_event_id = NULL,
+          workflow_id = CASE WHEN kind = 'inventory-status' THEN NULL ELSE workflow_id END,
+          mutation_actor = CASE WHEN kind = 'inventory-status' THEN NULL ELSE mutation_actor END,
+          mutation_correlation_id = CASE WHEN kind = 'inventory-status' THEN NULL ELSE mutation_correlation_id END
+        WHERE token = ? AND status = 'applying' AND apply_event_id = ?
+          AND (kind != 'inventory-status' OR NOT EXISTS (
+            SELECT 1 FROM line_mutation_attempts
+            WHERE pending_token = p.token AND outcome IN ('unknown','acknowledged')
+          ))`).bind(token, eventId).run();
     },
     async resolvePending(token, eventId, status, resolverActor) {
       await db.prepare(`UPDATE pending_line_commands SET status = ?, resolved_at = ?, resolver_actor = ?
@@ -242,9 +254,7 @@ export function createLineRepository(db: D1Database, ids: IdGenerator, clock: Cl
           ids.next(),
           action.correlationId,
           action.actor,
-          action.kind === "soldout"
-            ? "line_soldout"
-            : "line_revert",
+          action.kind === "inventory-status" ? "line_inventory_status" : `line_${action.kind}`,
           JSON.stringify(action.before),
           JSON.stringify(action.after),
           action.createdAt, action.id,
