@@ -380,6 +380,30 @@
   background: var(--dispatch-muted);
   font-size: 14px;
 }
+.dispatch-select {
+  position: relative;
+}
+.dispatch-select select {
+  appearance: none;
+  padding-inline-end: calc(var(--spacing, 0.25rem) * 9);
+}
+.dispatch-select svg {
+  position: absolute;
+  inset-inline-end: calc(var(--spacing, 0.25rem) * 3);
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--dispatch-foreground);
+  pointer-events: none;
+}
+@media (forced-colors: active) {
+  .dispatch-select select {
+    appearance: auto;
+    padding-inline-end: calc(var(--spacing, 0.25rem) * 2);
+  }
+  .dispatch-select svg {
+    display: none;
+  }
+}
 .dispatch-field-hint {
   font-size: 12px;
   line-height: 16px;

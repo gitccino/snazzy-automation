@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { bangkokDay, validDay } from "./parser";
-import { canMoveDispatchStage, dispatchStages, type DispatchStage } from "./dispatch-stage";
+import { dispatchStages, type DispatchStage } from "./dispatch-stage";
 import type { Completion, CreateDelivery, Delivery } from "./types";
 
 export type DispatchJob = {
@@ -95,7 +95,7 @@ export function createDispatchStore(db: D1Database) {
       const existing = await row(id, groups);
       if (!existing) return "not_found";
       if (existing.version !== input.version) return "conflict";
-      if (input.stage !== undefined && !canMoveDispatchStage(existing.stage, input.stage)) return "invalid";
+      if (input.stage === existing.stage) return "invalid";
       if (existing.stage === "sent" && input.stage === undefined) return "invalid";
       const method = input.methodId ?? existing.method_id;
       if (!(await db.prepare("SELECT id FROM dispatch_methods WHERE id=?").bind(method).first())) return "invalid";
@@ -110,7 +110,7 @@ export function createDispatchStore(db: D1Database) {
           .bind(existing.source_group_id, day, existing.product_id, id).first();
         if (duplicate) return "invalid";
       }
-      const takeClaim = input.stage === "preparing" && existing.claimed_by === null;
+      const takeClaim = input.stage !== undefined && existing.claimed_by === null;
       const claimedBy = stage === "waiting" ? null : takeClaim ? actor.id : existing.claimed_by;
       const claimedByName = stage === "waiting" ? null : takeClaim ? actor.name : existing.claimed_by_name;
       const completed = stage === "sent";

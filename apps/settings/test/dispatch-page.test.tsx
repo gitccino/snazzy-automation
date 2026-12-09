@@ -226,7 +226,7 @@ it("revalidates a changed access scope even when the revision is lower", async (
   await waitFor(() => expect(screen.queryByText("กำลังเชื่อมต่อใหม่")).toBeNull());
   expect(screen.queryByText("A-TEST-001")).toBeNull();
 });
-it("keeps a card in its confirmed stage until server acknowledgement", async () => {
+it("moves directly to sent from the edit menu after server acknowledgement", async () => {
   let snapshot = sample();
   const patch = deferred<Response>();
   const fetcher = vi.fn(async (url: string, init?: RequestInit) =>
@@ -246,8 +246,10 @@ it("keeps a card in its confirmed stage until server acknowledgement", async () 
   );
   await screen.findByText("ข้อความทดสอบสมมติ");
   fireEvent.click(screen.getByRole("button", { name: "แก้ไข" }));
-  fireEvent.change(screen.getByRole("combobox", { name: "สถานะ" }), {
-    target: { value: "preparing" },
+  const status = screen.getByRole("combobox", { name: "สถานะ" });
+  expect(within(status).getByRole("option", { name: "ส่งแล้ว" })).toBeTruthy();
+  fireEvent.change(status, {
+    target: { value: "sent" },
   });
   fireEvent.click(screen.getByRole("button", { name: "บันทึก" }));
   expect(
@@ -255,20 +257,20 @@ it("keeps a card in its confirmed stage until server acknowledgement", async () 
   ).toContain("A-TEST-001");
   expect(
     fetcher.mock.calls.find((call) => call[1]?.method === "PATCH")?.[1]?.body,
-  ).toBe(JSON.stringify({ version: 1, stage: "preparing" }));
+  ).toBe(JSON.stringify({ version: 1, stage: "sent" }));
   snapshot = {
     ...snapshot,
     revision: 2,
     jobs: snapshot.jobs.map((job) =>
       job.id === "job-example"
-        ? { ...job, stage: "preparing", version: 2 }
+        ? { ...job, stage: "sent", version: 2 }
         : job,
     ),
   };
   await act(async () => patch.resolve(ok(null)));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(
-    within(screen.getByRole("region", { name: "กำลังเตรียม" })).getByText(
+    within(screen.getByRole("region", { name: "ส่งแล้ว" })).getByText(
       "A-TEST-001",
     ),
   ).toBeTruthy();
