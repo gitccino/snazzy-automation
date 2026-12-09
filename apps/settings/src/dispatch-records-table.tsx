@@ -25,24 +25,24 @@ export default function DispatchRecordsTable({ snapshot, onOpen, onRequest }: {
     return [
       { id: "productId", header: "รหัสสินค้า", icon: Hash, width: 152,
         sortValue: (job) => job.productId,
-        cell: (job) => <button type="button" className="font-medium hover:underline focus-visible:underline" data-record-detail
+        cell: (job) => <button type="button" className="block max-w-full truncate text-start font-medium hover:underline focus-visible:underline" data-record-detail
           aria-label={`ดูรายละเอียด ${job.productId}`}
           onClick={(event) => { event.stopPropagation(); onOpen(event.currentTarget, job.id); }}>{job.productId}</button> },
-      { id: "methodId", header: "วิธีจัดส่ง", icon: Truck, width: 150,
+      { id: "methodId", header: "วิธีจัดส่ง", icon: Truck, width: 142,
         sortValue: (job) => job.methodId, text: methodName,
         filter: { options: snapshot.methods.map(({ id, label }) => ({ id, label })), value: (job) => job.methodId },
         cell: (job) => <Pill tone={job.methodId === "messenger" ? "violet" : "neutral"}>{methodName(job)}</Pill> },
-      { id: "stage", header: "สถานะ", icon: CircleDot, width: 158,
+      { id: "stage", header: "สถานะ", icon: CircleDot, width: 150,
         sortValue: (job) => job.stage, text: (job) => stageLabels[job.stage],
         filter: { options: stages.map((id) => ({ id, label: stageLabels[id] })), value: (job) => job.stage },
         cell: (job) => <Pill tone={tones[job.stage]}>{stageLabels[job.stage]}</Pill> },
-      { id: "scheduledAt", header: "กำหนดส่ง", icon: CalendarClock, width: 185,
+      { id: "scheduledAt", header: "กำหนดส่ง", icon: CalendarClock, width: 162,
         sortValue: (job) => job.scheduledAt, cell: (job) => format(job.scheduledAt) },
       { id: "claimedBy", header: "ผู้รับงาน", icon: User, width: 142,
         sortValue: (job) => job.claimedBy, cell: (job) => <span className="truncate">{job.claimedBy ?? "—"}</span> },
-      { id: "completedAt", header: "ส่งเมื่อ", icon: CalendarClock, width: 185,
+      { id: "completedAt", header: "ส่งเมื่อ", icon: CalendarClock, width: 162,
         sortValue: (job) => job.completedAt ?? null, cell: (job) => format(job.completedAt) },
-      { id: "recordedAt", header: "บันทึกเมื่อ", icon: CalendarClock, width: 185,
+      { id: "recordedAt", header: "บันทึกเมื่อ", icon: CalendarClock, width: 162,
         sortValue: (job) => job.recordedAt, cell: (job) => format(job.recordedAt) },
     ];
   }, [snapshot.methods, onOpen]);

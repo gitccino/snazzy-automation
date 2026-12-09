@@ -16,4 +16,3 @@ export function recordsEndpoint(request: RecordsRequest) {
   if (request.pageSize !== 20) params.set("size", String(request.pageSize));
   return params.size ? `${dispatchRecordsEndpoint}?${params}` : dispatchRecordsEndpoint;
 }
-

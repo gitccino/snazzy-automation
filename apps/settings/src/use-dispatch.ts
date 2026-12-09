@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import {
   detailSchema,
+  recordsSnapshotSchema,
   revisionSchema,
   snapshotSchema,
   type DispatchSnapshot,
@@ -52,13 +53,15 @@ export function useDispatch(endpoint = "/api/dispatch") {
       if ((keepVisible || keepBoardDuringSave.current) && open && current) control.current.ready = false;
       else block();
       try {
-        const response = await fetch(endpointRef.current, {
+        const endpoint = endpointRef.current;
+        const response = await fetch(endpoint, {
           cache: "no-store",
           credentials: "same-origin",
           signal: snapshotRequest.signal,
         });
         if (!response.ok) throw new DispatchFailure(response.status);
-        const { value } = success(snapshotSchema).parse(await response.json());
+        const schema = endpoint === "/api/dispatch" ? snapshotSchema : recordsSnapshotSchema;
+        const { value } = success(schema).parse(await response.json());
         if (!alive || request !== generation) return;
         if (
           current &&

@@ -247,7 +247,10 @@ export function RecordsTable<T extends { id: string }>({
         setPage(0)
     }
     const exportCsv = () => {
-        const esc = (s: string) => (/[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s)
+        const esc = (value: string) => {
+            const safe = /^[\s]*[=+@-]|^[\t\r\n]/.test(value) ? `'${value}` : value
+            return /[",\r\n]/.test(safe) ? `"${safe.replaceAll('"', '""')}"` : safe
+        }
         const lines = [columns.map((c) => esc(c.header)).join(','), ...shown.map((row) => columns.map((c) => esc(cellText(c, row))).join(','))]
         const url = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/csv' }))
         const a = document.createElement('a')

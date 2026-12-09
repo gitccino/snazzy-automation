@@ -33,6 +33,10 @@ export const snapshotSchema = z.object({
   jobs: z.array(jobSchema),
   total: z.number().int().nonnegative().optional(),
 });
+export const recordsSnapshotSchema = snapshotSchema.extend({
+  jobs: z.array(jobSchema.required({ completedAt: true })),
+  total: z.number().int().nonnegative(),
+});
 export const detailSchema = jobSchema.extend({
   originalText: z.string().nullable(),
 });
