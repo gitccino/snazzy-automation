@@ -17,10 +17,12 @@ export function validDay(day: string): boolean {
   const d = new Date(day + "T00:00:00Z");
   return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === day;
 }
-export function messengerCommandName(text: string): "/mess" | "/delivery" | "/mess-overview" | null {
-  const command = /^\/(mess-overview|delivery|book|tipwan|mess)(?=\s|$)/.exec(text.trim())?.[1];
-  if (!command) return null;
-  return command === "delivery" ? "/delivery" : command === "mess" ? "/mess" : "/mess-overview";
+export function messengerCommandName(text: string) {
+  const name = /^\S+/.exec(text.trim())?.[0];
+  if (name === "/book" || name === "/tipwan") return "/mess-overview";
+  if (name === "/mess" || name === "/delivery" || name === "/pickup" || name === "/mess-overview")
+    return name;
+  return null;
 }
 export function parseMessengerCommand(
   text: string,
@@ -29,12 +31,13 @@ export function parseMessengerCommand(
   text = text.trim();
   const name = messengerCommandName(text);
   if (!name) return null;
+  const error: MessengerInput = name === "/pickup" ? { ok: false, code: "invalid_pickup_command" } : invalid;
   if (
     !Number.isSafeInteger(eventTimestamp) ||
     eventTimestamp < 0 ||
     !Number.isFinite(new Date(eventTimestamp).getTime())
   )
-    return invalid;
+    return error;
   const today = bangkokDay(eventTimestamp);
   if (name === "/mess-overview") {
     const m = /^\S+(?:\s+([1-9]\d*))?$/.exec(text);
@@ -44,21 +47,21 @@ export function parseMessengerCommand(
       ? { ok: true, command: { type: "mess-overview", day: today, page } }
       : invalid;
   }
-  if (name === "/delivery") {
-    const body = text.slice(9).replace(/\\r\\n|\\[rn]/g, "\n");
-    const ids = extractProductIds(body);
-    if (ids.malformed || ids.values.length !== 1 || !Number.isSafeInteger(Number(ids.values[0]!.slice(2)))) return invalid;
-    return { ok: true, command: { type: "delivery-register", productId: ids.values[0]! } };
-  }
-  const body = text.slice(5).replace(/\\r\\n|\\[rn]/g, "\n");
+  const body = text.slice(name.length).replace(/\\r\\n|\\[rn]/g, "\n");
   const ids = extractProductIds(body);
   if (
     ids.malformed ||
-    ids.values.length !== 1 ||
-    !Number.isSafeInteger(Number(ids.values[0]!.slice(2)))
+    ids.values.length === 0 ||
+    ids.values.some(id => !Number.isSafeInteger(Number(id.slice(2))))
   )
-    return invalid;
+    return error;
+  if (ids.values.length > 1)
+    return name === "/pickup" ? { ok: false, code: "multiple_pickup_product_ids" } : invalid;
   const productId = ids.values[0]!;
+  if (name === "/pickup")
+    return { ok: true, command: { type: "delivery-register", productId, methodId: "pickup" } };
+  if (name === "/delivery")
+    return { ok: true, command: { type: "delivery-register", productId } };
   const schedules = Array.from(
     body.matchAll(/แมสเลย(?:ค่า)?|(?<!ค่า[ \t]*)แมสตอนนี้|วันนี้|พรุ่งนี้/g),
   );

@@ -5,11 +5,11 @@ export type MessengerCommand =
       scheduledAt: string;
       scheduleType: "Immediate" | "Scheduled";
     }
-  | { type: "delivery-register"; productId: string }
+  | { type: "delivery-register"; productId: string; methodId?: "pickup" }
   | { type: "mess-overview"; day: string; page: number };
 export type MessengerInput =
   | { ok: true; command: MessengerCommand }
-  | { ok: false; code: "invalid_messenger_command" };
+  | { ok: false; code: "invalid_messenger_command" | "invalid_pickup_command" | "multiple_pickup_product_ids" };
 export type DeliveryConnection = {
   baseId: string;
   productsTableId: string;

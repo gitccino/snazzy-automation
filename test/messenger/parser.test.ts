@@ -97,6 +97,45 @@ it.each([
 it("ignores other commands", () =>
   expect(parseMessengerCommand("/docs", ts)).toBeNull());
 
+it.each(["/pickup A-100", "/pickup a100", "/pickup รหัสสินค้า 100", "/pickup\n❤️A-100❤️\nJ&T EMS", String.raw`/pickup A-100\nprivate address`])("parses pickup without a method alias: %s", text => {
+  expect(parseMessengerCommand(text, ts)).toEqual({
+    ok: true,
+    command: { type: "delivery-register", productId: "A-100", methodId: "pickup" },
+  });
+});
+it.each(["/pickup", "/pickup private address", "/pickup A-0", "/pickup A-1-2", "/pickup A-9007199254740992", "/pickup A-100 A-0", "/pickup A-100 A-9007199254740992"])("rejects missing or malformed pickup IDs: %s", text => {
+  expect(parseMessengerCommand(text, ts)).toEqual({ ok: false, code: "invalid_pickup_command" });
+});
+it("keeps pickup timestamp errors typed", () => {
+  expect(parseMessengerCommand("/pickup A-100", NaN)).toEqual({ ok: false, code: "invalid_pickup_command" });
+});
+it.each(["/pickup A-100 A-101", "/pickup A-100 A-100"])("distinguishes multiple valid pickup IDs: %s", text => {
+  expect(parseMessengerCommand(text, ts)).toEqual({ ok: false, code: "multiple_pickup_product_ids" });
+});
+it.each(["/pickup2 A-100", "/pickup-now A-100", "/pickups A-100"])("ignores similar pickup prefixes: %s", text => {
+  expect(parseMessengerCommand(text, ts)).toBeNull();
+});
+it.each([
+  ["/pickup A-100", { ok: true, command: { type: "delivery-register", productId: "A-100", methodId: "pickup" } }],
+  ["/pickup A-0", { ok: false, code: "invalid_pickup_command" }],
+  ["/pickup A-100 A-101", { ok: false, code: "multiple_pickup_product_ids" }],
+])("preserves pickup input through sanitization: %s", (text, messenger) => {
+  const [event] = parseSupportedLineEvents({ events: [{
+    type: "message", timestamp: ts, webhookEventId: "pickup-event", replyToken: "r",
+    source: { type: "group", groupId: "g", userId: "u" },
+    message: { type: "text", id: "m", text: `${text}\nprivate address 0812345678` },
+  }] });
+  const safe = sanitizeMessengerEvent(event!);
+  expect(safe).toMatchObject({ message: { text: "/pickup" }, messenger });
+  expect(JSON.stringify(safe)).not.toContain("private address");
+  expect(sanitizeMessengerEvent(safe)).toEqual(safe);
+});
+it("preserves the delivery command shape", () => {
+  expect(parseMessengerCommand("/delivery J&T A-100", ts)).toEqual({
+    ok: true, command: { type: "delivery-register", productId: "A-100" },
+  });
+});
+
 it.each([
   ["/mess 14:30 A-12977", "2026-11-13T16:59:00Z", "2026-11-13T07:30:00.000Z"],
   [
