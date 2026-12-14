@@ -69,11 +69,20 @@ export function confirmationCard(
       ],
     };
   };
+  const heroImageUrl = reply.sale?.imageUrl ?? reply.statusChange?.imageUrl;
+  const header = reply.revert
+    ? { command: "/revert", title: "ยืนยันการย้อนกลับ" }
+    : reply.sale
+      ? { command: "/soldout", title: "ยืนยันการขาย" }
+      : reply.statusChange
+        ? { command: `/${reply.statusChange.command}`, title: "ยืนยันการเปลี่ยนสถานะ" }
+        : null;
+  const statusChangeBrand = reply.statusChange?.brandName?.trim() || null;
   return {
     type: "bubble", size: "mega",
-    ...(reply.sale?.imageUrl ? {
+    ...(heroImageUrl ? {
       hero: {
-        type: "image", url: reply.sale.imageUrl, size: "full", aspectRatio: "4:3", aspectMode: "cover",
+        type: "image", url: heroImageUrl, size: "full", aspectRatio: "4:3", aspectMode: "cover",
       },
     } : {}),
     body: {
@@ -83,11 +92,11 @@ export function confirmationCard(
           type: "box", layout: "horizontal", spacing: "md", alignItems: "center",
           contents: [
             { type: "image", url: new URL("/line/icons/check-v1.png", publicBaseUrl).toString(), size: "40px", aspectRatio: "1:1", flex: 0 },
-            reply.sale || reply.revert ? {
+            header ? {
               type: "box", layout: "vertical", spacing: "none", flex: 1,
               contents: [
-                { type: "text", text: reply.revert ? "/revert" : "/soldout", color: muted, size: "xs" },
-                { type: "text", text: reply.revert ? "ยืนยันการย้อนกลับ" : "ยืนยันการขาย", color: ink, size: "lg", weight: "bold", wrap: true },
+                { type: "text", text: header.command, color: muted, size: "xs" },
+                { type: "text", text: header.title, color: ink, size: "lg", weight: "bold", wrap: true },
               ],
             } : { type: "text", text: reply.text, color: ink, size: "md", wrap: true, flex: 1 },
           ],
@@ -97,6 +106,14 @@ export function confirmationCard(
           contents: [
             row("รหัสสินค้า", reply.sale.productId),
             row("ราคา", `${reply.sale.soldPrice.toLocaleString("en-US")} บาท`),
+          ],
+        }] : []),
+        ...(reply.statusChange ? [{
+          type: "box", layout: "vertical", margin: "xl", spacing: "md",
+          contents: [
+            row("รหัสสินค้า", reply.statusChange.productId),
+            ...(statusChangeBrand ? [row("แบรนด์", statusChangeBrand)] : []),
+            row("สถานะ", `${reply.statusChange.fromStatus} → ${reply.statusChange.toStatus}`),
           ],
         }] : []),
         ...(reply.revert ? [

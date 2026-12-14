@@ -13,7 +13,10 @@ import { fakeFetch, fixedClock, sequentialIdGenerator } from "../helpers/fakes";
 
 let nextFixture = 122;
 
-function setup(initialStatus: string | null = "In") {
+function setup(
+  initialStatus: string | null = "In",
+  productMeta: { imageUrl?: string | null; brandName?: string | null } = {},
+) {
   const productId = `A-${++nextFixture}`;
   let status = initialStatus;
   const writes: unknown[] = [];
@@ -33,7 +36,13 @@ function setup(initialStatus: string | null = "In") {
         match: request => request.method === "GET",
         respond: () => Response.json({ records: status === null ? [] : [{
           id: "rec1",
-          fields: { "Product ID": productId, "สถานะ": status, "Sold Price": 900 },
+          fields: {
+            "Product ID": productId,
+            "สถานะ": status,
+            "Sold Price": 900,
+            ...(productMeta.imageUrl ? { "Product Images": [{ url: productMeta.imageUrl }] } : {}),
+            ...(productMeta.brandName ? { "Brand Name": productMeta.brandName } : {}),
+          },
         }] }),
       },
       {
@@ -202,4 +211,122 @@ it("allows a fresh tap when Airtable definitively rejected the previous write", 
   expect(fixture.status()).toBe("In");
   expect(await fixture.click(reply.approveData, "fresh-tap")).toMatchObject({ kind: "text", text: expect.stringContaining("Reserve") });
   expect(fixture.status()).toBe("Reserve");
+});
+
+it.each([
+  ["trade", "Trade"],
+  ["rent", "Rent"],
+  ["reserve", "Reserve"],
+])("renders photo, brand, product ID, and status transition on /%s confirmation cards in both directions", async (command, target) => {
+  const imageUrl = "https://cdn.example/products/a-100.jpg";
+  const fixture = setup("In", { imageUrl, brandName: "Chanel" });
+
+  const forward = await confirmation(fixture.request(command));
+  const [forwardMsg] = renderCommandReply(forward, "https://worker.example");
+  expect(forwardMsg).toMatchObject({
+    type: "flex",
+    contents: {
+      type: "bubble",
+      hero: { type: "image", url: imageUrl, size: "full", aspectRatio: "4:3", aspectMode: "cover" },
+      body: {
+        contents: [
+          {
+            contents: [
+              expect.anything(),
+              {
+                contents: [
+                  { text: `/${command}` },
+                  { text: "ยืนยันการเปลี่ยนสถานะ" },
+                ],
+              },
+            ],
+          },
+          {
+            contents: [
+              { contents: [{ text: "รหัสสินค้า" }, { text: fixture.productId }] },
+              { contents: [{ text: "แบรนด์" }, { text: "Chanel" }] },
+              { contents: [{ text: "สถานะ" }, { text: `In → ${target}` }] },
+            ],
+          },
+        ],
+      },
+    },
+  });
+
+  // Retrying the same event while pending keeps the photo and brand on the card.
+  const retry = await confirmation(fixture.request(command));
+  expect(retry.statusChange).toEqual({
+    command,
+    productId: fixture.productId,
+    fromStatus: "In",
+    toStatus: target,
+    imageUrl,
+    brandName: "Chanel",
+  });
+
+  await fixture.click(forward.approveData);
+  expect(fixture.status()).toBe(target);
+
+  const reverse = await confirmation(fixture.request(command, "request-back"));
+  const [reverseMsg] = renderCommandReply(reverse, "https://worker.example");
+  expect(reverseMsg).toMatchObject({
+    type: "flex",
+    contents: {
+      hero: { type: "image", url: imageUrl },
+      body: {
+        contents: [
+          expect.anything(),
+          {
+            contents: [
+              { contents: [{ text: "รหัสสินค้า" }, { text: fixture.productId }] },
+              { contents: [{ text: "แบรนด์" }, { text: "Chanel" }] },
+              { contents: [{ text: "สถานะ" }, { text: `${target} → In` }] },
+            ],
+          },
+        ],
+      },
+    },
+  });
+
+  await fixture.click(reverse.approveData, "confirm-back");
+  expect(fixture.status()).toBe("In");
+});
+
+it.each([
+  ["trade", "Trade"],
+  ["rent", "Rent"],
+  ["reserve", "Reserve"],
+])("omits photo and brand gracefully on /%s confirmation cards when product metadata is missing", async (command, target) => {
+  const fixture = setup("In");
+  const reply = await confirmation(fixture.request(command));
+  const [message] = renderCommandReply(reply, "https://worker.example");
+  expect(message).toMatchObject({
+    type: "flex",
+    contents: {
+      type: "bubble",
+      body: {
+        contents: [
+          {
+            contents: [
+              expect.anything(),
+              {
+                contents: [
+                  { text: `/${command}` },
+                  { text: "ยืนยันการเปลี่ยนสถานะ" },
+                ],
+              },
+            ],
+          },
+          {
+            contents: [
+              { contents: [{ text: "รหัสสินค้า" }, { text: fixture.productId }] },
+              { contents: [{ text: "สถานะ" }, { text: `In → ${target}` }] },
+            ],
+          },
+        ],
+      },
+    },
+  });
+  if (message?.type !== "flex") throw new Error("Expected flex message");
+  expect(message.contents).not.toHaveProperty("hero");
 });
