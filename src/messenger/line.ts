@@ -71,11 +71,13 @@ export async function prepareMessengerReply(
     const safe = sanitizeMessengerEvent(event);
     if (safe.type !== "message") throw new Error("Invalid messenger event");
     const parsed = safe.messenger;
-    if (!parsed?.ok)
-      return {
-        kind: "text",
-        text: "⚠️ ไม่สามารถบันทึกแมสได้",
-      };
+    if (!parsed?.ok) {
+      if (parsed?.code === "invalid_pickup_command")
+        return { kind: "text", text: "⚠️ ไม่สามารถบันทึกนัดรับได้" };
+      if (parsed?.code === "multiple_pickup_product_ids")
+        return { kind: "text", text: "⚠️ กรุณาระบุสินค้าเพียงรายการเดียว เช่น /pickup A-100" };
+      return { kind: "text", text: "⚠️ ไม่สามารถบันทึกแมสได้" };
+    }
     const c = parsed.command;
     result =
       c.type === "mess-overview"

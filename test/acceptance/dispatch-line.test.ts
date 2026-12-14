@@ -63,7 +63,21 @@ function fixture() {
     deps.messenger.clock = {now:()=>new Date("2026-11-14T01:00:00Z")};
     return prepareMessengerReply(saved.params.event,deps.messenger);
   }
-  return {environment,config,queued,providers,event,route,run};
+  async function workflow(index = queued.length - 1) {
+    const saved = queued[index];
+    if (!saved) throw new Error("missing_queue_event");
+    const step = {
+      async do(_name: string, optionsOrCallback: unknown, callback?: () => Promise<unknown>) {
+        return (callback ?? optionsOrCallback as () => Promise<unknown>)();
+      },
+    };
+    return Reflect.apply(LineCommandWorkflow.prototype.run, { env: environment }, [
+      { instanceId: saved.id, payload: saved.params }, step,
+    ]);
+  }
+  const replies = () => providers.mock.calls.filter(([url]) => String(url).endsWith("/message/reply"))
+    .map(([, init]) => JSON.parse(String(init?.body)));
+  return {environment,config,queued,providers,event,route,run,workflow,replies};
 }
 it("captures signed allowed /delivery once, strips private Workflow text and serves the D1 board", async () => {
   const f = fixture();
@@ -131,6 +145,110 @@ it("honors legacy source quote identity from imported D1 rows without Airtable d
   expect((await f.route(event)).status).toBe(200);
   expect(f.providers.mock.calls.some(call=>String(call[0]).endsWith("/message/reply"))).toBe(true);
   expect(f.providers.mock.calls.every(call=>!String(call[0]).includes("api.airtable.com"))).toBe(true);
+});
+it("registers signed pickup without aliases, retains original text and replies once across replay", async () => {
+  const f = fixture();
+  const text = "/pickup A-100\nJ&T EMS\nprivate address 0812345678";
+  const event = f.event(text);
+  expect((await f.route(event, false)).status).toBe(401);
+  expect((await f.route(f.event(text, crypto.randomUUID(), "Cdenied"))).status).toBe(200);
+  expect(f.queued).toHaveLength(0);
+  expect((await db.prepare("SELECT * FROM dispatch_ingress").all()).results).toHaveLength(0);
+  expect((await f.route(event)).status).toBe(200);
+  expect(f.queued[0]?.params.event).toMatchObject({
+    message: { text: "/pickup" }, messenger: { ok: true, command: { methodId: "pickup" } },
+  });
+  expect(JSON.stringify(f.queued)).not.toContain("private address");
+  await f.workflow();
+  expect(f.replies()).toEqual([{ replyToken: "reply", messages: [{ type: "text", text: "บันทึกรายการจัดส่ง A-100 แล้ว" }] }]);
+  const [job] = (await store.board("2026-11-14", ["CtestGroup"])).jobs;
+  expect(job).toMatchObject({ productId: "A-100", methodId: "pickup", stage: "waiting", scheduledAt: null, version: 1 });
+  expect(await db.prepare("SELECT schedule_type,delivery_day,original_text FROM dispatch_jobs WHERE id=?").bind(job!.id).first())
+    .toEqual({ schedule_type: "Unscheduled", delivery_day: "2026-11-14", original_text: text });
+  await f.route(event);
+  await f.workflow();
+  expect(f.replies()).toHaveLength(1);
+  expect((await store.board("2026-11-14", ["CtestGroup"])).jobs).toEqual([job]);
+  expect((await db.prepare("SELECT * FROM dispatch_ingress").all()).results).toHaveLength(0);
+  expect(f.providers.mock.calls.filter(([url]) => String(url).includes("api.airtable.com"))).toHaveLength(1);
+});
+it.each([
+  ["/pickup", "⚠️ ไม่สามารถบันทึกนัดรับได้"],
+  ["/pickup A-XYZ", "⚠️ ไม่สามารถบันทึกนัดรับได้"],
+  ["/pickup A-100 A-0", "⚠️ ไม่สามารถบันทึกนัดรับได้"],
+  ["/pickup A-9007199254740992", "⚠️ ไม่สามารถบันทึกนัดรับได้"],
+  ["/pickup A-100 A-101", "⚠️ กรุณาระบุสินค้าเพียงรายการเดียว เช่น /pickup A-100"],
+])("replies to invalid signed pickup without capturing or creating a job: %s", async (text, reply) => {
+  const f = fixture();
+  expect((await f.route(f.event(text))).status).toBe(200);
+  await f.workflow();
+  expect(f.replies()).toEqual([{ replyToken: "reply", messages: [{ type: "text", text: reply }] }]);
+  expect((await db.prepare("SELECT * FROM dispatch_jobs").all()).results).toHaveLength(0);
+  expect((await db.prepare("SELECT * FROM dispatch_ingress").all()).results).toHaveLength(0);
+  expect(f.providers.mock.calls.filter(([url]) => String(url).includes("api.airtable.com"))).toHaveLength(0);
+});
+it("replies with the existing not-found message for an unknown pickup product", async () => {
+  const f = fixture();
+  const fetcher = f.providers.getMockImplementation()!;
+  f.providers.mockImplementation(async (url, init) => String(url).includes("api.airtable.com")
+    ? Response.json({ records: [] }) : fetcher(url, init));
+  await f.route(f.event("/pickup A-100"));
+  await f.workflow();
+  expect(f.replies()).toEqual([{ replyToken: "reply", messages: [{ type: "text", text: "⚠️ ไม่พบสินค้า A-100" }] }]);
+  expect((await db.prepare("SELECT * FROM dispatch_jobs").all()).results).toHaveLength(0);
+  expect((await db.prepare("SELECT * FROM dispatch_ingress").all()).results).toHaveLength(0);
+});
+it.each([
+  ["/delivery J&T A-100", "/pickup A-100", "jt", "preparing"],
+  ["/mess A-100 แมสเลย", "/pickup A-100", "messenger", "sent"],
+  ["/pickup A-100", "/delivery EMS A-100", "pickup", "ready"],
+  ["/pickup A-100", "/mess A-100 แมสเลย", "pickup", "sent"],
+] as const)("preserves the existing method and stage when %s is followed by %s", async (first, duplicate, methodId, stage) => {
+  const f = fixture();
+  await f.route(f.event(first));
+  await f.workflow();
+  const [job] = (await store.board("2026-11-14", ["CtestGroup"])).jobs;
+  expect(await store.edit(job!.id, ["CtestGroup"], { version: 1, stage }, { id: staff, name: "Staff" }, "2026-11-14T02:00:00Z")).toBe("updated");
+  const before = await store.detail(job!.id, ["CtestGroup"]);
+  f.providers.mockClear();
+  await f.route(f.event(duplicate));
+  await f.workflow();
+  expect(f.replies()).toEqual([{ replyToken: "reply", messages: [{ type: "text", text: `มีรายการจัดส่ง A-100 สำหรับวันที่ 14/11/2026 แล้ว${stage === "sent" ? " · ✓ เสร็จสิ้น" : ""}` }] }]);
+  expect(await store.detail(job!.id, ["CtestGroup"])).toEqual(before);
+  expect(before).toMatchObject({ methodId, stage, originalText: first });
+  expect((await db.prepare("SELECT * FROM dispatch_jobs").all()).results).toHaveLength(1);
+  expect((await db.prepare("SELECT * FROM dispatch_ingress").all()).results).toHaveLength(0);
+  expect(f.providers.mock.calls.filter(([url]) => String(url).includes("api.airtable.com"))).toHaveLength(0);
+});
+it("uses the original Bangkok date for unscheduled pickup across midnight", async () => {
+  const f = fixture();
+  for (const timestamp of ["2026-12-31T16:59:00Z", "2026-12-31T17:01:00Z"]) {
+    await f.route({ ...f.event("/pickup A-100"), timestamp: Date.parse(timestamp) });
+    await f.workflow();
+  }
+  expect((await db.prepare("SELECT delivery_day,scheduled_at,schedule_type FROM dispatch_jobs ORDER BY delivery_day").all()).results).toEqual([
+    { delivery_day: "2026-12-31", scheduled_at: null, schedule_type: "Unscheduled" },
+    { delivery_day: "2027-01-01", scheduled_at: null, schedule_type: "Unscheduled" },
+  ]);
+  expect(f.replies()).toHaveLength(2);
+});
+it.each(["/book", "/mess-overview"])("excludes pickup from %s while retaining messenger jobs", async command => {
+  const f = fixture();
+  await f.route(f.event("/pickup A-100")); await f.run();
+  await f.route(f.event("/mess A-2 แมสเลย")); await f.run();
+  await f.route(f.event(command));
+  const overview = JSON.stringify(await f.run());
+  expect(overview).toContain("A-2");
+  expect(overview).not.toContain("A-100");
+});
+it("keeps pickup unavailable when Dispatch is inactive", async () => {
+  const f = fixture();
+  await db.prepare("UPDATE dispatch_meta SET active=0 WHERE id=1").run();
+  await f.route(f.event("/pickup A-100"));
+  await f.workflow();
+  expect(f.replies()).toEqual([{ replyToken: "reply", messages: [{ type: "text", text: "⚠️ ระบบจัดส่งยังไม่พร้อมใช้งาน" }] }]);
+  expect((await db.prepare("SELECT * FROM dispatch_jobs").all()).results).toHaveLength(0);
+  expect(f.providers.mock.calls.filter(([url]) => String(url).includes("api.airtable.com"))).toHaveLength(0);
 });
 async function completionFixture() {
   vi.useFakeTimers({ toFake: ["Date"] });

@@ -115,9 +115,11 @@ function methodBadge(methodId: string, methods: DispatchSnapshot["methods"]) {
     jt: "J&T",
     ems: "Ems",
   };
+  const badgeStyle =
+    methodId === "messenger" ? "messenger" : methodId === "pickup" ? "pickup" : "post";
   return (
     <span
-      className={`dispatch-badge ${methodId === "messenger" ? "dispatch-badge-messenger" : "dispatch-badge-post"}`}
+      className={`dispatch-badge dispatch-badge-${badgeStyle}`}
     >
       {known[methodId] ?? label}
     </span>

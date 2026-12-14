@@ -28,6 +28,18 @@ it("holds private text only in D1 and returns a privacy-minimal scoped board", a
   expect(await env.DB.prepare("SELECT * FROM dispatch_ingress").all()).toMatchObject({ results: [] });
   expect(board.revision).toBe(await store.version());
 });
+it("offers Pickup on the board and changes only the method of an unscheduled delivery", async () => {
+  await register("job", "C1", "jt", null);
+  const before = await store.board("2026-11-14", ["C1"]);
+  expect(before.methods).toContainEqual({ id: "pickup", label: "Pickup" });
+  expect(before.jobs[0]).toMatchObject({
+    methodId: "jt", stage: "waiting", scheduledAt: null, recordedAt: input.registeredAt,
+  });
+  expect(await store.edit("job", ["C1"], { version: 1, methodId: "pickup" },
+    { id: "a", name: "Alice" }, "2026-11-15T01:00:00.000Z")).toBe("updated");
+  const after = await store.board("2026-11-14", ["C1"]);
+  expect(after.jobs).toEqual([{ ...before.jobs[0], methodId: "pickup", version: 2 }]);
+});
 it("has one claim winner and protects the assignee and sent-job metadata", async () => {
   await register();
   const [a, b] = await Promise.all([

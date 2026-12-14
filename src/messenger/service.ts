@@ -234,7 +234,9 @@ async function registerDispatch(
     await store.discardCapture(source.eventId);
     return message(`บันทึกรายการจัดส่ง ${observed.productId} แล้ว`);
   }
-  const methodId = command.type === "mess-register" ? "messenger" : await store.methodForEvent(source.eventId);
+  const methodId = command.type === "mess-register"
+    ? "messenger"
+    : command.methodId ?? await store.methodForEvent(source.eventId);
   if (!methodId || (command.type === "delivery-register" && methodId === "messenger")) {
     await store.discardCapture(source.eventId);
     return message("⚠️ กรุณาระบุวิธีส่ง J&T หรือ EMS เพียงวิธีเดียว (แมสเซนเจอร์ใช้ /mess)");
