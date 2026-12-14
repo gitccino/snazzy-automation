@@ -1,4 +1,4 @@
-import { alreadyOutCard, saleSuccessCard } from './search-card';
+import { alreadyOutCard } from './search-card';
 import { confirmationCard, revertSuccessCard } from './confirmation-card';
 import type { CommandReply } from './soldout';
 import type { LineButton } from './client';
@@ -51,7 +51,6 @@ export function renderCommandReply(reply: CommandReply, publicBaseUrl: string): 
   if (reply.kind === 'text') {
     if (reply.alreadyOut) { const card=alreadyOutCard(reply.alreadyOut,publicBaseUrl); return flex(card.text,card.contents); }
     if (reply.revertSuccess) return flex(reply.text,revertSuccessCard(publicBaseUrl));
-    if (reply.saleSuccess) { const {productId,soldPrice,product}=reply.saleSuccess; const card=saleSuccessCard(productId,soldPrice,publicBaseUrl,product); return flex(card.text,card.contents); }
     return [{type:'text',text:reply.recoveryWarning ? `${reply.recoveryWarning}\n${reply.text}` : reply.text}];
   }
   if (reply.text.length <= 2000) return flex(reply.text,confirmationCard(reply,publicBaseUrl));

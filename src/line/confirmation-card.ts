@@ -71,6 +71,11 @@ export function confirmationCard(
   };
   return {
     type: "bubble", size: "mega",
+    ...(reply.sale?.imageUrl ? {
+      hero: {
+        type: "image", url: reply.sale.imageUrl, size: "full", aspectRatio: "4:3", aspectMode: "cover",
+      },
+    } : {}),
     body: {
       type: "box", layout: "vertical", paddingAll: "24px", backgroundColor: background,
       contents: [
