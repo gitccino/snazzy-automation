@@ -23,7 +23,7 @@
   --dispatch-drag-fill: #26262624;
   --dispatch-danger: oklch(0.704 0.191 22.216);
   --dispatch-danger-foreground: var(--dispatch-danger);
-  --dispatch-pickup-foreground: var(--color-yellow-500);
+  --dispatch-pickup-foreground: var(--color-yellow-200);
   --dispatch-post-foreground: var(--color-blue-300);
   --dispatch-badge-fill: 15%;
   --dispatch-badge-border: 25%;
