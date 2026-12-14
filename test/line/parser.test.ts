@@ -51,3 +51,39 @@ describe("parseLineCommand", () => {
     expect(parseLineCommand(input)).toEqual({ ok: false, code: "invalid_report_command" });
   }
 });
+
+describe("case-insensitive slash commands and /seach alias", () => {
+  it.each([
+    ["/Search a-13117", { type: "search", productId: "A-13117" }],
+    ["/SEARCH A-13117   ", { type: "search", productId: "A-13117" }],
+    ["/seach a-13117", { type: "search", productId: "A-13117" }],
+    ["/Seach a-13117  ", { type: "search", productId: "A-13117" }],
+    ["/SEACH 13117", { type: "search", productId: "A-13117" }],
+    ["/SOLDOUT A-1234 ราคา 1290  ", { type: "soldout", productId: "A-1234", soldPrice: 1290 }],
+    ["/Report  ", { type: "report", page: 1 }],
+    ["/REPORT 7/10/2026 2  ", { type: "report", reportDate: "2026-10-07", page: 2 }],
+    ["/Help ", { type: "help" }],
+    ["/Upload", { type: "upload" }],
+    ["/Docs ", { type: "docs" }],
+    ["/DOCS 7/10/2026 ", { type: "docs", publicationDate: "2026-10-07" }],
+    ["/Revert", { type: "revert" }],
+    ["/Reserve A-1234 ", { type: "inventory-status", command: "reserve", productId: "A-1234" }],
+    ["/Trade A-1234", { type: "inventory-status", command: "trade", productId: "A-1234" }],
+    ["/RENT A-1234", { type: "inventory-status", command: "rent", productId: "A-1234" }],
+    ["/TestSearch 2 ", { type: "testsearch", caseNumber: 2 }],
+    ["/TestSoldout 3", { type: "testsoldout", caseNumber: 3 }],
+    ["/TestUpload 1", { type: "testupload", caseNumber: 1 }],
+    ["/TestReport 9 2", { type: "testreport", caseNumber: 9, page: 2 }],
+    ["/TestDocs 4", { type: "testdocs", caseNumber: 4 }],
+  ])("parses %s", (text, expected) => expect(parseLineCommand(text)).toEqual({ ok: true, command: expected }));
+
+  it.each([
+    ["/Search2 a-13117", "unknown_command"],
+    ["/Seach2 a-13117", "unknown_command"],
+    ["/Booking", "unknown_command"],
+    ["/Book-now", "unknown_command"],
+    ["/SOLDOUT-extra A-1 thb 100", "unknown_command"],
+  ])("keeps non-command prefix %s rejected", (text, code) =>
+    expect(parseLineCommand(text)).toEqual({ ok: false, code }),
+  );
+});
