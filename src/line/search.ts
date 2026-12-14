@@ -11,7 +11,7 @@ import { notFoundText, parseErrorText, soldoutMessages } from "./messages";
 import type { DailySaleProduct, InventoryProduct, ParsedCommand } from "./types";
 import { commandListCard, helpCard } from "./help-card";
 import { docsStartCard, uploadStartCard } from "./upload-card";
-import { alreadyOutCard, saleSuccessCard, searchCard, type SearchCardReply } from "./search-card";
+import { alreadyOutCard, searchCard, type SearchCardReply } from "./search-card";
 
 export type UploadTriggerResult =
   | { status: "started"; importRunId: string }
@@ -126,23 +126,24 @@ function testSoldoutReply(caseNumber: number | null, publicBaseUrl: string): str
   if (caseNumber === null) return commandListCard(publicBaseUrl, "/testsoldout", "ตัวอย่างข้อความ /soldout", "setting-yellow-v1", labels.map((label, index) => [String(index + 1), label]));
   const productId = "A-22";
   const soldPrice = 12000;
+  if (caseNumber === 2) return soldoutMessages.success(productId);
   if (caseNumber === 1) {
     const reply = {
-      kind: "buttons" as const, sale: { productId, soldPrice },
+      kind: "buttons" as const,
+      sale: { productId, soldPrice, imageUrl: "https://scdn.line-apps.com/n/channel_devcenter/img/fx/01_1_cafe.png" },
       text: `ยืนยันขาย ${productId} ราคา ${soldPrice.toLocaleString("en-US")} บาท`,
       approveData: "preview-approve", rejectData: "preview-reject",
     };
     return { kind: "flex", text: reply.text, contents: confirmationCard(reply, publicBaseUrl, { approveText: "/testsoldout 2", rejectText: "/testsoldout 4" }) };
   }
-  if (caseNumber === 2 || caseNumber === 3) {
+  if (caseNumber === 3) {
     const product: InventoryProduct = {
       recordId: "preview-only", productId, inventoryStatus: "Out", soldPrice,
       soldAt: "2026-10-07T07:30:00.000Z", soldBy: "S", uploadDate: "2026-09-26",
       airtableUrl: "https://airtable.com",
-      imageUrl: "https://scdn.line-apps.com/n/channel_devcenter/img/fx/01_1_cafe.png",
       brandName: "CHANEL", modelName: "Classic Card Holder",
     };
-    return caseNumber === 2 ? saleSuccessCard(productId, soldPrice, publicBaseUrl, product) : alreadyOutCard(product, publicBaseUrl);
+    return alreadyOutCard(product, publicBaseUrl);
   }
   switch (caseNumber) {
     case 4: return soldoutMessages.cancelled(productId);

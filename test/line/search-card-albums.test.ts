@@ -36,10 +36,9 @@ it('keeps only the Airtable action and preserves its external browser behavior',
  validateReplyMessages([{type:'flex',altText:noAirtableCard.text,contents:noAirtableCard.contents}]);
 });
 
-it('requests external opening for Airtable actions on soldout cards',async()=>{
- const {alreadyOutCard,saleSuccessCard}=await import('../../src/line/search-card');
+it('requests external opening for the Airtable action on the already-out card',async()=>{
+ const {alreadyOutCard}=await import('../../src/line/search-card');
  const product={recordId:'rec1',productId:'A-1',inventoryStatus:'Out' as const,soldPrice:100,soldAt:null,soldBy:null,uploadDate:null,airtableUrl:'https://airtable.com/app/tbl/rec'};
- for(const card of [alreadyOutCard(product,'https://worker.example'),saleSuccessCard('A-1',100,'https://worker.example',product)]) {
-  expect((card.contents.footer as {contents:{action:{uri:string}}[]}).contents[0]!.action.uri).toBe(product.airtableUrl+"?openExternalBrowser=1");
- }
+ const card=alreadyOutCard(product,'https://worker.example');
+ expect((card.contents.footer as {contents:{action:{uri:string}}[]}).contents[0]!.action.uri).toBe(product.airtableUrl+"?openExternalBrowser=1");
 });

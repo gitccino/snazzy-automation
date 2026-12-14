@@ -122,7 +122,7 @@ it('lets a new 13000 sale win and repairs a delayed 12000 write through real D1 
   const success = await resolveSoldout('approve',replacement.token,actor,'new-approval-'+pending.token,'new-corr',{
     ...d,mutation:createMutationCoordinator('new-approval-workflow',dependencies),
   });
-  expect(success).toMatchObject({saleSuccess:{soldPrice:13000}});
+  expect(success).toMatchObject({ kind: "text", text: `บันทึกรายการขาย ${pending.productId} เรียบร้อยแล้ว` });
   expect(writes).toEqual([13000]);
   expect(current.soldBy).toBe('Beam (U2)');
   current={...current,...pending.after}; // Provider applies the previously timed-out write late.
