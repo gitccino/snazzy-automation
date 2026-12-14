@@ -128,15 +128,18 @@ it("previews soldout cases with safe confirmation buttons and no pipeline calls"
     const parsed = parseLineCommand(`/testsoldout${suffix}`);
     if (!parsed.ok || parsed.command.type !== "testsoldout") throw new Error("Expected soldout preview");
     const reply = await handleReadOnlyCommand(parsed.command, d);
-    if (parsed.command.caseNumber === null || parsed.command.caseNumber <= 3) {
+    if (parsed.command.caseNumber === null || parsed.command.caseNumber === 1 || parsed.command.caseNumber === 3) {
       expect(reply).toMatchObject({ kind: "flex" });
       if (typeof reply === "string") throw new Error("Expected Flex card");
       if (parsed.command.caseNumber === 1) {
+        expect(reply.contents).toHaveProperty("hero.type", "image");
         const card = JSON.stringify(reply.contents);
         expect(card).not.toContain('"type":"postback"');
         expect(card).toContain('"text":"/testsoldout 2"');
         expect(card).toContain('"text":"/testsoldout 4"');
       }
+    } else if (parsed.command.caseNumber === 2) {
+      expect(reply).toBe("บันทึกรายการขาย A-22 เรียบร้อยแล้ว");
     } else expect(typeof reply).toBe("string");
   }
   expect(d.inventory.findByProductId).not.toHaveBeenCalled();
@@ -235,13 +238,12 @@ it('still returns a product and safe feedback when optional album lookup throws'
  expect(json).not.toContain('secret');
 });
 
-it('renders an unknown album explanation without changing soldout cards', async()=>{
- const {searchCard,alreadyOutCard,saleSuccessCard}=await import('../../src/line/search-card');
+it('renders an unknown album explanation only on the search card', async()=>{
+ const {searchCard,alreadyOutCard}=await import('../../src/line/search-card');
  const {validateReplyMessages}=await import('../../src/line/client');
  const product={recordId:'r',productId:'A-1',inventoryStatus:'In' as const,soldPrice:null,soldAt:null,soldBy:null,uploadDate:null,airtableUrl:'https://airtable.com/r'};
  const card=searchCard(product,'https://worker.example',{status:'unknown'});
  expect(JSON.stringify(card)).toContain('ไม่สามารถระบุอัลบั้ม iCloud');
  validateReplyMessages([{type:'flex',altText:card.text,contents:card.contents}]);
  expect(JSON.stringify(alreadyOutCard(product,'https://worker.example'))).not.toContain('iCloud');
- expect(JSON.stringify(saleSuccessCard('A-1',100,'https://worker.example',product))).not.toContain('iCloud');
 });

@@ -25,11 +25,6 @@ export type CommandReply = (
   | {
       kind: "text";
       text: string;
-      saleSuccess?: {
-        productId: string;
-        soldPrice: number;
-        product?: InventoryProduct;
-      };
       revertSuccess?: boolean;
       alreadyOut?: InventoryProduct;
     }
@@ -38,7 +33,7 @@ export type CommandReply = (
       text: string;
       approveData: string;
       rejectData: string;
-      sale?: { productId: string; soldPrice: number };
+      sale?: { productId: string; soldPrice: number; imageUrl?: string | null };
       revert?: { productId: string; before: SaleValues; after: SaleValues };
     }
 ) & { recoveryWarning?: string };
@@ -52,26 +47,16 @@ export interface SoldoutDeps {
   ids: IdGenerator;
 }
 
-function saleReply(
-  productId: string,
-  soldPrice: number,
-  product?: InventoryProduct,
-): CommandReply {
-  return {
-    kind: "text",
-    saleSuccess: { productId, soldPrice, ...(product ? { product } : {}) },
-    text: `บันทึก ${productId} เป็น Out ราคา ${soldPrice.toLocaleString("en-US")} บาท`,
-  };
-}
+const soldoutStatuses = ["In", "Reserve", "Trade"];
 
-function confirmationReply(pending: PendingLineCommand): CommandReply {
+function confirmationReply(pending: PendingLineCommand, imageUrl?: string | null): CommandReply {
   const price = pending.soldPrice;
   if (price === null) {
     throw new Error("soldout pending command has no price");
   }
   return {
     kind: "buttons",
-    sale: { productId: pending.productId, soldPrice: price },
+    sale: { productId: pending.productId, soldPrice: price, imageUrl },
     text: `ยืนยันขาย ${pending.productId} ราคา ${price.toLocaleString("en-US")} บาท`,
     approveData: `action=soldout&decision=approve&token=${pending.token}`,
     rejectData: `action=soldout&decision=reject&token=${pending.token}`,
@@ -93,16 +78,18 @@ export async function prepareSoldout(
   if (existing !== null) {
     if (["failed", "rejected", "expired"].includes(existing.status))
       return { kind: "text", text: soldoutMessages.expired };
-    return confirmationEnabled
-      ? confirmationReply(existing)
-      : resolveSoldout(
-          "approve",
-          existing.token,
-          requester,
-          sourceEventId,
-          sourceEventId,
-          deps,
-        );
+    if (confirmationEnabled) {
+      const product = await deps.inventory.findByProductId(existing.productId);
+      return confirmationReply(existing, product?.imageUrl);
+    }
+    return resolveSoldout(
+      "approve",
+      existing.token,
+      requester,
+      sourceEventId,
+      sourceEventId,
+      deps,
+    );
   }
 
   const recovery = await deps.mutation.recover(
@@ -127,7 +114,12 @@ export async function prepareSoldout(
     };
   }
 
-  if (!["In", "Reserve"].includes(product.inventoryStatus)) return {kind:"text",text:`ไม่สามารถบันทึกการขาย ${product.productId} ได้ เนื่องจากสถานะปัจจุบันคือ ${product.inventoryStatus}`};
+  if (!soldoutStatuses.includes(product.inventoryStatus)) {
+    return {
+      kind: "text",
+      text: `ไม่สามารถบันทึกการขาย ${product.productId} ได้ เนื่องจากสถานะปัจจุบันคือ ${product.inventoryStatus}`,
+    };
+  }
 
   const before: SaleValues = {
     inventoryStatus: product.inventoryStatus,
@@ -164,7 +156,7 @@ export async function prepareSoldout(
   }
 
   const reply = confirmationEnabled
-    ? confirmationReply(pending)
+    ? confirmationReply(pending, product.imageUrl)
     : await resolveSoldout(
         "approve",
         pending.token,
@@ -202,7 +194,7 @@ export async function resolveSoldout(
     return { kind: "text", text: soldoutMessages.expired };
   }
   if (pending.status === "approved" && pending.soldPrice !== null) {
-    return saleReply(pending.productId, pending.soldPrice);
+    return { kind: "text", text: soldoutMessages.success(pending.productId) };
   }
 
   const resolver = actorText(actor.displayName, actor.userId);
@@ -267,10 +259,8 @@ export async function resolveSoldout(
     });
     await deps.mutation.committed(pending.productId);
     return {
-      ...saleReply(pending.productId, pending.soldPrice, {
-        ...product,
-        ...after,
-      }),
+      kind: "text",
+      text: soldoutMessages.success(pending.productId),
       recoveryWarning: recovery.warning,
     };
   } catch (error) {

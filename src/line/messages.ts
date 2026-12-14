@@ -124,6 +124,7 @@ export function saleValuesText(values: SaleValues): string {
 }
 
 export const soldoutMessages = {
+  success: (productId: string) => `บันทึกรายการขาย ${productId} เรียบร้อยแล้ว`,
   pending: (productId: string) => `⚠️ มีคำสั่งสำหรับ ${productId} ที่รอยืนยันหรือกำลังดำเนินการอยู่`,
   cancelled: (productId: string) => `⚠️ ยกเลิกการขาย ${productId}`,
   expired: "⚠️ คำยืนยันหมดอายุหรือถูกใช้แล้ว",

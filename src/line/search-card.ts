@@ -10,32 +10,17 @@ export interface SearchCardReply {
 }
 
 export function searchCard(product: InventoryProduct, publicBaseUrl: string, album?: AlbumLookup): SearchCardReply {
-  return productCard(product, publicBaseUrl, searchText(product), undefined, false, album);
+  return productCard(product, publicBaseUrl, searchText(product), false, album);
 }
 
 export function alreadyOutCard(product: InventoryProduct, publicBaseUrl: string): SearchCardReply {
-  return productCard(product, publicBaseUrl, alreadyOutText(product), undefined, true);
-}
-
-export function saleSuccessCard(
-  productId: string,
-  soldPrice: number,
-  publicBaseUrl: string,
-  product?: InventoryProduct,
-): SearchCardReply {
-  return productCard(
-    { ...product, productId, inventoryStatus: "Out" },
-    publicBaseUrl,
-    `บันทึก ${productId} เป็น Out ราคา ${soldPrice.toLocaleString("en-US")} บาท`,
-    soldPrice,
-  );
+  return productCard(product, publicBaseUrl, alreadyOutText(product), true);
 }
 
 function productCard(
-  product: Pick<InventoryProduct, "productId" | "inventoryStatus"> & Partial<InventoryProduct>,
+  product: InventoryProduct,
   publicBaseUrl: string,
   text: string,
-  soldPrice?: number,
   alreadyOut = false,
   album?: AlbumLookup,
 ): SearchCardReply {
@@ -102,10 +87,8 @@ function productCard(
               row("ขายเมื่อวันที่", soldAtText(product.soldAt ?? null)),
             ] : [
               ...(!["In","Out"].includes(product.inventoryStatus) ? [row("สถานะ",product.inventoryStatus)] : []),
-              soldPrice !== undefined
-                ? row("ราคา", `${soldPrice.toLocaleString("en-US")} บาท`)
-                : row(product.brandName ? "แบรนด์" : "รุ่น", product.brandName || product.modelName || "ไม่พบข้อมูล"),
-              ...(product.uploadDate !== undefined || soldPrice === undefined ? [row("วันที่อัปโหลด", date)] : []),
+              row(product.brandName ? "แบรนด์" : "รุ่น", product.brandName || product.modelName || "ไม่พบข้อมูล"),
+              row("วันที่อัปโหลด", date),
               ...(albumNames ? [{type: "text", text: albumNames, color: ink, size: "sm", align: "end", wrap: true, margin: "xs"}] : []),
             ],
           },

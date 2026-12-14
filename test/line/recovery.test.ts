@@ -10,7 +10,7 @@ import { testEnv } from "../helpers/env";
 import { sequentialIdGenerator } from "../helpers/fakes";
 
 let sequence = 99000;
-function setup(legacy: Partial<SaleValues> = {}) {
+function setup(productOverrides: Partial<Pick<InventoryProduct, "imageUrl"> & SaleValues> = {}) {
   const productId = `A-${sequence++}`;
   const ids = sequentialIdGenerator(productId);
   let now = new Date("2026-09-01T10:00:00.000Z");
@@ -18,7 +18,7 @@ function setup(legacy: Partial<SaleValues> = {}) {
   const actor = { groupId: `C-${productId}`, userId: "U1", displayName: "Mint" };
   let state: InventoryProduct = {
     recordId: `rec-${productId}`, productId, uploadDate: null, airtableUrl: "https://airtable/r",
-    inventoryStatus: "In", soldPrice: null, soldAt: null, soldBy: null, ...legacy,
+    inventoryStatus: "In", soldPrice: null, soldAt: null, soldBy: null, ...productOverrides,
   };
   const writes: SaleValues[] = [];
   const inventory = {
@@ -132,13 +132,44 @@ it("restores exact legacy In values through the real Airtable writer and D1 audi
   expect(JSON.parse(audit!.after_value)).toEqual(legacy);
 });
 
-function webhookSetup() {
-  const h = setup();
+function webhookSetup(productOverrides?: Parameters<typeof setup>[0]) {
+  const h = setup(productOverrides);
   const line = { sendReplyMessages: vi.fn().mockResolvedValue({requestId:null}), replyFlex: vi.fn(), pushMessage: vi.fn(), replyQuotedText: async () => undefined, replyText: vi.fn().mockResolvedValue(undefined), replyButtons: vi.fn(), getGroupMemberProfile: vi.fn().mockResolvedValue({ userId: "U1", displayName: "Mint" }) };
   const d: WebhookDeps = { ...h.d, publicBaseUrl: "https://worker.example", line, allowedGroupId: h.actor.groupId, confirmationEnabled: false, audit: { record: vi.fn() }, triggerDocs: vi.fn(), triggerUpload: vi.fn() };
   const message = (name: string, text: string): SupportedLineEvent => ({ type: "message", webhookEventId: h.source(name), replyToken: `reply-${name}`, source: { type: "group", groupId: h.actor.groupId, userId: h.actor.userId }, message: { id: name, type: "text", text } });
   return { ...h, d, message, line };
 }
+
+it.each([
+  { inventoryStatus: "Trade", imageUrl: "https://images.example/product.jpg" },
+  { inventoryStatus: "In", imageUrl: "https://images.example/product.jpg" },
+  { inventoryStatus: "Reserve", imageUrl: null },
+])("confirms and records a $inventoryStatus sale through LINE", async product => {
+  const h = webhookSetup(product);
+  h.d.confirmationEnabled = true;
+
+  await processLineEvents([h.message("sale", `/soldout ${h.productId} THB 100`)], h.d);
+
+  const pending = await h.d.repo.findPendingBySourceEvent(h.source("sale"));
+  expect(pending?.before.inventoryStatus).toBe(product.inventoryStatus);
+  const [confirmation] = h.line.sendReplyMessages.mock.lastCall?.[1] ?? [];
+  expect(confirmation).toMatchObject({ type: "flex", altText: expect.stringContaining(h.productId) });
+  if (product.imageUrl) expect(confirmation).toHaveProperty("contents.hero.url", product.imageUrl);
+  else expect(confirmation).not.toHaveProperty("contents.hero");
+  expect(JSON.stringify(confirmation)).toContain("100 บาท");
+  expect(JSON.stringify(confirmation)).toContain(`action=soldout&decision=reject&token=${pending!.token}`);
+  expect(h.writes).toHaveLength(0);
+  await processLineEvents([{
+    type: "postback", source: { type: "group", groupId: h.actor.groupId, userId: h.actor.userId },
+    webhookEventId: h.source("approve"), replyToken: "reply-approve",
+    postback: { data: `action=soldout&decision=approve&token=${pending!.token}` },
+  }], h.d);
+
+  expect(h.state()).toMatchObject({ inventoryStatus: "Out", soldPrice: 100 });
+  expect(h.line.sendReplyMessages.mock.lastCall?.[1]).toEqual([
+    { type: "text", text: `บันทึกรายการขาย ${h.productId} เรียบร้อยแล้ว` },
+  ]);
+});
 
 it("attempts later events despite reply failure without replaying an uncertain mutation reply", async () => {
   const h = webhookSetup();
@@ -184,7 +215,11 @@ it.each(["soldout", "revert"] as const)("recovers completed %s when saving the d
   h.setTime("2026-09-01T11:00:00.000Z");
   await processLineEvents([event], h.d);
   const delivered = h.line.sendReplyMessages.mock.lastCall;
-  expect(delivered?.[1]?.[0]?.altText).toContain(kind === "soldout" ? "เป็น Out ราคา 100" : "สำเร็จ");
+  if (kind === "soldout") {
+    expect(delivered?.[1]).toEqual([{ type: "text", text: `บันทึกรายการขาย ${h.productId} เรียบร้อยแล้ว` }]);
+  } else {
+    expect(delivered?.[1]?.[0]?.altText).toContain("สำเร็จ");
+  }
   expect(h.writes).toHaveLength(kind === "soldout" ? 1 : 2);
   const action = await testEnv().DB.prepare("SELECT actor FROM line_actions WHERE product_id = ? AND kind = ?")
     .bind(h.productId, kind).first<{ actor: string }>();

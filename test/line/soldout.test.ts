@@ -229,9 +229,12 @@ it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEG
   },
 );
 
-it("rejects a claimed command without mutating Airtable", async () => {
-  const d = deps();
-  d.repo.claimPending = vi.fn().mockResolvedValue(soldoutPending());
+it("cancels a Trade sale without mutating Airtable", async () => {
+  const tradeProduct = { ...product, inventoryStatus: "Trade" };
+  const d = deps(tradeProduct);
+  await prepareSoldout({ productId: "A-1", soldPrice: 1290 }, actor, "evt-command", true, d);
+  expect(d.repo.createPending).toHaveBeenCalledOnce();
+  d.repo.claimPending.mockResolvedValue(d.repo.createPending.mock.calls[0]![0]);
 
   await expect(resolveSoldout("reject", "tok", actor, "evt-approve", "corr", d))
     .resolves.toEqual({ kind: "text", text: "⚠️ ยกเลิกการขาย A-1" });
@@ -298,7 +301,7 @@ it("waits for durable intent persistence before writing Airtable", async () => {
   expect(d.inventory.updateSaleValues).toHaveBeenCalledOnce();
 });
 
-it.each(['Rent','Trade','Pledge','Future status'])('blocks sale from %s with actual status', async status => {
+it.each(['Rent','Pledge','Future status'])('blocks sale from %s with actual status', async status => {
   const d=deps({...product,inventoryStatus:status});
   const result=await prepareSoldout({productId:'A-1',soldPrice:1290},actor,'evt-status',true,d);
   expect(result.text).toContain(status);
