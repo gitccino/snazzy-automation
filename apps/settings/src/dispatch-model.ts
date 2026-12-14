@@ -62,7 +62,7 @@ export function bangkokDay(date: Date | string = new Date()): string {
     .slice(0, 10);
 }
 export function jobIsFuture(job: DispatchJob, day: string): boolean {
-  return job.scheduledAt !== null && bangkokDay(job.scheduledAt) > day;
+  return job.stage !== "sent" && job.scheduledAt !== null && bangkokDay(job.scheduledAt) > day;
 }
 export function jobTimestamp(job: DispatchJob): string {
   return job.scheduledAt ?? job.recordedAt;

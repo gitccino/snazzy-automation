@@ -1,6 +1,7 @@
 import { testEnv } from "../helpers/env";
 const env = testEnv();
 import { beforeEach, expect, it } from "vitest";
+import { bangkokDay } from "../../src/messenger/parser";
 import { dispatchStages } from "../../src/messenger/dispatch-stage";
 import { createDispatchStore } from "../../src/messenger/dispatch-store";
 import { input } from "./fixtures";
@@ -116,12 +117,33 @@ it("deduplicates simultaneous registration and preserves first capture across re
   await store.capture({eventId: input.sourceEventId, groupId: "C1", messageId: input.sourceMessageId, text: "replacement"});
   expect((await env.DB.prepare("SELECT * FROM dispatch_ingress").all()).results).toHaveLength(0);
 });
-it("includes all waiting dates and only the selected day's sent jobs", async () => {
-  await register();
-  expect((await store.board("2026-12-01", ["C1"])).jobs).toHaveLength(1);
-  await store.complete("job", { at: now, userId: "u", name: "User" });
-  expect((await store.board("2026-12-01", ["C1"])).jobs).toHaveLength(0);
-  expect((await store.board("2026-11-14", ["C1"])).jobs).toHaveLength(1);
+it.each([
+  { method: "jt", scheduledAt: null },
+  { method: "messenger", scheduledAt: "2026-11-15T03:00:00.000Z" },
+])("keeps $method jobs on the board only on the Bangkok day they were sent", async ({ method, scheduledAt }) => {
+  await register("job", "C1", method, scheduledAt);
+  const beforeMidnight = "2026-11-14T16:59:59.999Z";
+  const atMidnight = "2026-11-14T17:00:00.000Z";
+  const boardAt = (instant: string) => store.board(bangkokDay(Date.parse(instant)), ["C1"]);
+
+  const waiting = await boardAt(beforeMidnight);
+  expect(waiting.jobs).toMatchObject([{ id: "job", stage: "waiting" }]);
+  expect(await store.edit("job", ["C1"], { version: 1, stage: "sent" }, { id: "u", name: "User" }, beforeMidnight))
+    .toBe("updated");
+  const sent = await boardAt(beforeMidnight);
+  expect(sent.jobs).toMatchObject([{
+    id: "job", stage: "sent", recordedAt: input.registeredAt, scheduledAt,
+  }]);
+  expect(await boardAt(atMidnight)).toMatchObject({ jobs: [], revision: sent.revision });
+});
+it("keeps older jobs sent today even when recorded and delivery dates were yesterday", async () => {
+  await register("job", "C1", "jt", null);
+  const today = "2026-11-15";
+  await store.complete("job", { at: "2026-11-14T17:00:00.000Z", userId: "u", name: "User" });
+  expect((await store.board(today, ["C1"])).jobs).toMatchObject([{
+    id: "job", stage: "sent", recordedAt: input.registeredAt, scheduledAt: null,
+  }]);
+  expect((await store.board("2026-11-14", ["C1"])).jobs).toEqual([]);
 });
 it("retains the observed LINE version and resets a cleared schedule to its registration day", async () => {
   const d = { ...input, id:"reschedule", sourceEventId:"reschedule", sourceMessageId:"reschedule" };

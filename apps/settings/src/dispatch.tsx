@@ -1,6 +1,19 @@
 import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { Dialog } from "@base-ui/react/dialog";
-import { Moon02Icon, SaveIcon, Sun01Icon } from "@hugeicons/core-free-icons";
+import {
+  AlertCircleIcon,
+  Calendar03Icon,
+  CheckmarkCircle02Icon,
+  Clock01Icon,
+  GripVerticalIcon,
+  HistoryIcon,
+  Moon02Icon,
+  PackageIcon,
+  SaveIcon,
+  Sun01Icon,
+  TruckIcon,
+  User02Icon,
+} from "@hugeicons/core-free-icons";
 import {
   Kanban,
   KanbanBoard,
@@ -34,6 +47,26 @@ import "./dispatch.css";
 const DispatchRecordsTable = lazy(() => import("./dispatch-records-table"));
 
 const dispatchThemeKey = "snazzy-dispatch-theme";
+const stageIcons = {
+  waiting: Clock01Icon,
+  preparing: PackageIcon,
+  ready: TruckIcon,
+  sent: CheckmarkCircle02Icon,
+} satisfies Record<Stage, typeof Clock01Icon>;
+const waitingDateIcons = {
+  today: null,
+  yesterday: HistoryIcon,
+  older: AlertCircleIcon,
+} satisfies Record<ReturnType<typeof groupWaitingJobs>["current"][number]["id"], typeof Clock01Icon | null>;
+
+function BoardIcon({ icon }: { icon: typeof Clock01Icon }) {
+  return (
+    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none"
+      stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+      {icon.map(([Tag, { key, ...attributes }]) => <Tag key={key} {...attributes} />)}
+    </svg>
+  );
+}
 
 function getDispatchTheme(): "light" | "dark" {
   try {
@@ -114,32 +147,34 @@ function WifiOff01() {
 function methodBadge(methodId: string, methods: DispatchSnapshot["methods"]) {
   const label =
     methods.find((method) => method.id === methodId)?.label ?? methodId;
-  const known: Record<string, string> = {
-    messenger: "Mess",
-    jt: "J&T",
-    ems: "Ems",
-  };
-  const badgeStyle =
-    methodId === "messenger" ? "messenger" : methodId === "pickup" ? "pickup" : "post";
+  const badgeClass = methodId === "messenger" || methodId === "pickup"
+    ? `dispatch-badge dispatch-badge-${methodId}`
+    : "dispatch-badge";
+  const shortLabel = methodId === "messenger" ? "Mess"
+    : methodId === "jt" ? "J&T"
+    : methodId === "ems" ? "EMS"
+    : label;
   return (
-    <span
-      className={`dispatch-badge dispatch-badge-${badgeStyle}`}
-    >
-      {known[methodId] ?? label}
-    </span>
+    <span className={badgeClass}>{shortLabel}</span>
   );
 }
-function JobCardContent({ job, snapshot }: { job: DispatchJob; snapshot: DispatchSnapshot }) {
+function JobCardContent({ job, snapshot, sortable = false }: { job: DispatchJob; snapshot: DispatchSnapshot; sortable?: boolean }) {
   const timestampLabel = jobDateTimeLabel(job);
   const timestampDescription = `${job.scheduledAt ? "กำหนดส่ง" : "บันทึกเมื่อ"} ${timestampLabel}`;
   return (
     <>
       <span className="dispatch-card-top">
-        <strong>{job.productId}</strong>
         {methodBadge(job.methodId, snapshot.methods)}
+        {sortable && <span className="dispatch-card-grip"><BoardIcon icon={GripVerticalIcon} /></span>}
       </span>
+      <strong>{job.productId}</strong>
       <span className="dispatch-card-bottom">
-        <span className="dispatch-submitter">{job.submitter}</span>
+        {job.submitter.trim() && (
+          <span className="dispatch-submitter">
+            <BoardIcon icon={User02Icon} />
+            <span>{job.submitter}</span>
+          </span>
+        )}
         <span id={`dispatch-time-${job.id}`} className="sr-only">{timestampDescription}</span>
         <time dateTime={jobTimestamp(job)}>
           {job.scheduledAt ? <Calendar03 /> : <Save01 />}
@@ -205,6 +240,28 @@ export function DispatchPage({ records = false }: { records?: boolean }) {
   const [previewColumns, setPreviewColumns] = useState<Record<string, DispatchJob[]> | null>(null);
   const [boardOrder, setBoardOrder] = useState<BoardOrder | null>(null);
   const [pendingDrop, setPendingDrop] = useState<PendingDrop | null>(null);
+  const [mobileStage, setMobileStage] = useState<Stage>("waiting");
+  const boardRef = useRef<HTMLDivElement | null>(null);
+  const selectStage = (stage: Stage) => {
+    setMobileStage(stage);
+    const board = boardRef.current;
+    const column = board?.querySelector<HTMLElement>(`[data-dispatch-stage="${stage}"]`);
+    if (board && column) {
+      const left = column.getBoundingClientRect().left - board.getBoundingClientRect().left + board.scrollLeft;
+      board.scrollTo({ left, behavior: "instant" });
+    }
+  };
+  const syncMobileStage = (event: React.UIEvent<HTMLDivElement>) => {
+    const board = event.currentTarget;
+    if (board.scrollWidth <= board.clientWidth) return;
+    const boardLeft = board.getBoundingClientRect().left;
+    const nearest = stages.reduce((closest, stage) => {
+      const column = board.querySelector<HTMLElement>(`[data-dispatch-stage="${stage}"]`);
+      const distance = column ? Math.abs(column.getBoundingClientRect().left - boardLeft) : Infinity;
+      return distance < closest.distance ? { stage, distance } : closest;
+    }, { stage: mobileStage, distance: Infinity });
+    setMobileStage(nearest.stage);
+  };
   const request = useRef(0);
   const latestSnapshot = useRef(api.snapshot);
   latestSnapshot.current = api.snapshot;
@@ -305,6 +362,8 @@ export function DispatchPage({ records = false }: { records?: boolean }) {
     : confirmedColumns;
   const waitingCurrentGroups = snapshot ? groupWaitingJobs(rawColumns.waiting ?? [], snapshot.day).current : [];
   const columns: Record<string, DispatchJob[]> = { ...rawColumns, waiting: waitingCurrentGroups.flatMap((group) => group.jobs) };
+  const columnCount = (stage: Stage) =>
+    columns[stage].length + (stage === "waiting" ? waitingGroups?.tomorrow.length ?? 0 : 0);
   const endDrag = () => {
     setDragged(null);
     setPreviewColumns(null);
@@ -321,11 +380,20 @@ export function DispatchPage({ records = false }: { records?: boolean }) {
     <main className={records ? "dispatch-page dispatch-records-page" : "dispatch-page"} data-dispatch-theme={theme}>
       <div
         className="dispatch-content"
+        data-active-stage={mobileStage}
         inert={!api.connected}
         aria-hidden={!api.connected || undefined}
       >
         <header className="dispatch-header">
-          <div>
+          <div className="dispatch-heading">
+            <h1>งานจัดส่ง</h1>
+            {snapshot && <p>{dateLabel(snapshot.day)}</p>}
+          </div>
+          <div className="dispatch-header-actions">
+            <nav className="dispatch-view-nav" aria-label="มุมมองงานจัดส่ง">
+              <a href="/dispatch" aria-current={records ? undefined : "page"}>บอร์ด</a>
+              <a href="/dispatch/records" aria-current={records ? "page" : undefined}>รายการจัดส่ง</a>
+            </nav>
             <button
               type="button"
               className="dispatch-theme-toggle"
@@ -333,24 +401,9 @@ export function DispatchPage({ records = false }: { records?: boolean }) {
               title={themeLabel}
               onClick={toggleTheme}
             >
-              <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none"
-                stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-                {themeIcon.map(([Tag, { key, ...attributes }]) => <Tag key={key} {...attributes} />)}
-              </svg>
+              <BoardIcon icon={themeIcon} />
             </button>
-            <div className="dispatch-heading">
-              <h1>งานจัดส่ง</h1>
-              {snapshot && <p>{dateLabel(snapshot.day)}</p>}
-            </div>
-            <nav className="dispatch-view-nav" aria-label="มุมมองงานจัดส่ง">
-              <a href="/dispatch" aria-current={records ? undefined : "page"}>บอร์ด</a>
-              <a href="/dispatch/records" aria-current={records ? "page" : undefined}>รายการจัดส่ง</a>
-            </nav>
           </div>
-          <span className="dispatch-live">
-            <i />
-            อัปเดตสด
-          </span>
         </header>
         {notice && !selection && (
           <p role="alert" className="dispatch-notice">
@@ -364,6 +417,14 @@ export function DispatchPage({ records = false }: { records?: boolean }) {
         )}
         {!records && snapshot && (
           <>
+            <nav className="dispatch-stage-picker" aria-label="สถานะงานจัดส่ง">
+              {stages.map((stage) => (
+                <button key={stage} type="button" aria-pressed={mobileStage === stage} onClick={() => selectStage(stage)}>
+                  {stageLabels[stage]}
+                  <span className="dispatch-stage-count">{columnCount(stage)}</span>
+                </button>
+              ))}
+            </nav>
             <Kanban
               key={snapshot.scope}
               value={columns}
@@ -404,55 +465,69 @@ export function DispatchPage({ records = false }: { records?: boolean }) {
                 setPendingDrop(null);
               }}
             >
-              <KanbanBoard className="dispatch-board" aria-label="งานจัดส่งวันนี้">
+              <KanbanBoard ref={boardRef} onScroll={syncMobileStage} className="dispatch-board" aria-label="งานจัดส่งวันนี้">
                 {stages.map((stage) => {
-                  const jobs = columns[stage] ?? [];
+                  const jobs = columns[stage];
+                  const renderCard = (job: DispatchJob) => (
+                    <KanbanItem key={job.id} value={job.id} disabled={disabled} className="dispatch-sortable-card">
+                      <KanbanItemHandle
+                        render={<button type="button" disabled={disabled} />}
+                        className="dispatch-card dispatch-card-handle"
+                        aria-label={`ดูรายละเอียด ${job.productId}`}
+                        aria-describedby={`dispatch-time-${job.id}`}
+                        aria-keyshortcuts="Space"
+                        onClick={(event) => openCard(event.currentTarget, job.id)}
+                      >
+                        <JobCardContent job={job} snapshot={snapshot} sortable />
+                      </KanbanItemHandle>
+                    </KanbanItem>
+                  );
                   return (
                     <KanbanColumn
                       key={stage}
                       value={stage}
                       render={<section />}
                       className="dispatch-column"
+                      data-dispatch-stage={stage}
                       aria-label={stageLabels[stage]}
                     >
                       <h2>
+                        <BoardIcon icon={stageIcons[stage]} />
                         {stageLabels[stage]}
-                        <span className="dispatch-count">{jobs.length + (stage === "waiting" ? waitingGroups?.tomorrow.length ?? 0 : 0)}</span>
+                        <span className="dispatch-count">{columnCount(stage)}</span>
                       </h2>
                       <KanbanColumnContent value={stage} className="dispatch-card-list">
-                        {(stage === "waiting" ? waitingCurrentGroups : [{ id: stage, label: null, jobs }]).map((group) => (
-                          <React.Fragment key={group.id}>
-                            {group.jobs.length > 0 && group.label && <h3 className="dispatch-date-heading">{group.label}</h3>}
-                            {group.jobs.map((job) => {
-                              const label = `ดูรายละเอียด ${job.productId}`;
-                              const content = <JobCardContent job={job} snapshot={snapshot} />;
-                              return (
-                                <KanbanItem key={job.id} value={job.id} disabled={disabled} className="dispatch-sortable-card">
-                                  <KanbanItemHandle
-                                    render={<button type="button" disabled={disabled} />}
-                                    className="dispatch-card dispatch-card-handle"
-                                    aria-label={label}
-                                    aria-describedby={`dispatch-time-${job.id}`}
-                                    aria-keyshortcuts="Space"
-                                    onClick={(event) => openCard(event.currentTarget, job.id)}
-                                  >
-                                    {content}
-                                  </KanbanItemHandle>
-                                </KanbanItem>
-                              );
-                            })}
-                          </React.Fragment>
-                        ))}
-                        {jobs.length === 0 && !(stage === "waiting" && waitingGroups?.tomorrow.length) && <p className="dispatch-empty">ยังไม่มีงาน</p>}
+                        {stage === "waiting" ? waitingCurrentGroups.filter((group) => group.jobs.length > 0).map((group) => {
+                          const dateIcon = waitingDateIcons[group.id];
+                          return (
+                            <div key={group.id} className="dispatch-date-group" data-date-group={group.id}>
+                              <div className="dispatch-date-header">
+                                <h3 className="dispatch-date-heading">
+                                  {dateIcon ? <BoardIcon icon={dateIcon} /> : <i aria-hidden="true" />}
+                                  {group.label}
+                                </h3>
+                                <span className="dispatch-date-count">{group.jobs.length}</span>
+                              </div>
+                              {group.jobs.map(renderCard)}
+                            </div>
+                          );
+                        }) : jobs.map(renderCard)}
+                        {jobs.length === 0 && !(stage === "waiting" && waitingGroups?.tomorrow.length) && <div className="dispatch-empty"><BoardIcon icon={stageIcons[stage]} /><p>ยังไม่มีงาน</p></div>}
                       </KanbanColumnContent>
                       {stage === "waiting" && !!waitingGroups?.tomorrow.length && (
                         <section className="dispatch-planning" aria-label="พรุ่งนี้">
-                          <h3 className="dispatch-date-heading">พรุ่งนี้</h3>
-                          {waitingGroups.tomorrow.map((job) => (
-                            <button key={job.id} type="button" className="dispatch-card" disabled={disabled} aria-label={`ดูรายละเอียด ${job.productId}`} aria-describedby={`dispatch-time-${job.id}`} onClick={(event) => openCard(event.currentTarget, job.id)}>
-                              <JobCardContent job={job} snapshot={snapshot} />
-                            </button>
-                          ))}
+                          <span className="dispatch-planning-title"><BoardIcon icon={Calendar03Icon} />งานตามวันนัด</span>
+                          <div className="dispatch-date-group" data-date-group="tomorrow">
+                            <div className="dispatch-date-header">
+                              <h3 className="dispatch-date-heading"><BoardIcon icon={Calendar03Icon} />พรุ่งนี้</h3>
+                              <span className="dispatch-date-count">{waitingGroups.tomorrow.length}</span>
+                            </div>
+                            {waitingGroups.tomorrow.map((job) => (
+                              <button key={job.id} type="button" className="dispatch-card" disabled={disabled} aria-label={`ดูรายละเอียด ${job.productId}`} aria-describedby={`dispatch-time-${job.id}`} onClick={(event) => openCard(event.currentTarget, job.id)}>
+                                <JobCardContent job={job} snapshot={snapshot} />
+                              </button>
+                            ))}
+                          </div>
                         </section>
                       )}
                     </KanbanColumn>
@@ -470,6 +545,7 @@ export function DispatchPage({ records = false }: { records?: boolean }) {
             {futureJobs.length > 0 && (
               <section className="dispatch-column dispatch-scheduled" aria-label="งานตามวันนัด">
                 <h2>
+                  <BoardIcon icon={Calendar03Icon} />
                   งานตามวันนัด
                   <span className="dispatch-count">{futureJobs.length}</span>
                 </h2>

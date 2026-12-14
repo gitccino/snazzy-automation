@@ -75,7 +75,8 @@ export function createDispatchStore(db: D1Database) {
       const [meta, methods, jobs] = await db.batch<Record<string, unknown>>([
         db.prepare("SELECT revision FROM dispatch_meta WHERE id=1"),
         db.prepare("SELECT id,label FROM dispatch_methods ORDER BY CASE id WHEN 'messenger' THEN 0 WHEN 'jt' THEN 1 ELSE 2 END,id"),
-        db.prepare(`SELECT * FROM dispatch_jobs WHERE ${scope} AND (delivery_day=? OR stage!='sent')
+        db.prepare(`SELECT * FROM dispatch_jobs WHERE ${scope}
+          AND (stage!='sent' OR date(completed_at, '+7 hours')=?)
           ORDER BY CASE WHEN delivery_day=? THEN 0 WHEN delivery_day<? THEN 1 ELSE 2 END,
           delivery_day, COALESCE(scheduled_at,registered_at), product_id,id`)
           .bind(...allowedGroupIds, day, day, day),

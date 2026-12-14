@@ -348,6 +348,7 @@ it("uses the server Bangkok day despite device clock skew and follows midnight s
     day: "2040-01-01",
     jobs: [
       snapshot.jobs[0],
+      { ...snapshot.jobs[0], id: "sent", productId: "SENT-TODAY", stage: "sent", scheduledAt: "2040-01-03T10:00:00+07:00" },
       { ...snapshot.jobs[1], scheduledAt: "2040-01-02T10:00:00+07:00" },
     ],
   };
@@ -362,11 +363,15 @@ it("uses the server Bangkok day despite device clock skew and follows midnight s
       "A-TEST-002",
     ),
   ).toBeTruthy();
-  current = { ...current, day: "2040-01-02" };
+  const sent = within(screen.getByRole("region", { name: "ส่งแล้ว" }));
+  const card = sent.getByRole("button", { name: "ดูรายละเอียด SENT-TODAY", description: "กำหนดส่ง 3 ม.ค. · 10:00" });
+  expect(card.querySelector("time")?.getAttribute("datetime")).toBe("2040-01-03T10:00:00+07:00");
+  current = { ...current, day: "2040-01-02", jobs: current.jobs.filter((job) => job.stage !== "sent") };
   await act(async () => stream().revision(current));
   await waitFor(() =>
     expect(screen.queryByRole("region", { name: "พรุ่งนี้" })).toBeNull(),
   );
+  expect(sent.queryByText("SENT-TODAY")).toBeNull();
   expect(
     within(screen.getByRole("region", { name: "รอเตรียม" })).getByText(
       "A-TEST-002",
