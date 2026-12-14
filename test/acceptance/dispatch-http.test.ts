@@ -65,7 +65,7 @@ it("serves the live D1 board and protected job details through the staff Worker"
       const restricted = new Request(origin + path, { headers: { "Cf-Access-Jwt-Assertion": token } });
       expect((await staff.fetch(restricted, env)).status).toBe(403);
     }
-    for (const path of ["/dispatch", "/dispatch/"]) {
+    for (const path of ["/dispatch", "/dispatch/", "/dispatch/records", "/dispatch/records/"]) {
       const page = await staff.fetch(new Request(origin + path, { headers: { "Cf-Access-Jwt-Assertion": token } }), env);
       expect(page.status).toBe(200);
       expect(await page.text()).toBe("dispatch shell");
@@ -80,6 +80,34 @@ it("serves the live D1 board and protected job details through the staff Worker"
     const overview = await board.json<{ value: { revision: number; jobs: { id: string }[] } }>();
     expect(overview.value.jobs.map((job) => job.id)).toEqual(["public-job"]);
     expect(JSON.stringify(overview)).not.toContain("synthetic private address");
+    await automation.DB.prepare(`INSERT INTO dispatch_jobs (
+         id,product_record_id,product_id,method_id,stage,delivery_day,schedule_type,registered_at,
+         submitter_user_id,submitter_name,source_group_id,source_message_id,source_event_id,completed_at
+         ) VALUES ('historic-job','historical-product','A-019','ems','sent','2020-01-02',
+           'Unscheduled','2020-01-02T10:00:00Z','Utest','Synthetic submitter','CtestGroup',
+           'historical-message','historical-event','2020-01-02T12:00:00Z')`).run();
+    expect((await request("/records", {}, false)).status).toBe(401);
+    expect((await request("/records?sort=original_text")).status).toBe(400);
+    expect((await request("/records?day=2026-02-30")).status).toBe(400);
+    expect(await (await request("/records?size=1")).json()).toMatchObject({
+      value: { total: 2, jobs: [{ id: "public-job" }] },
+    });
+    expect(await (await request("/records?size=1&page=1")).json()).toMatchObject({
+      value: { total: 2, jobs: [{ id: "historic-job", completedAt: "2020-01-02T12:00:00Z" }] },
+    });
+    expect(await (await request("/records?size=1&q=a-019&stage=sent&day=2020-01-02&method=ems")).json()).toMatchObject({
+      value: { total: 1, jobs: [{ id: "historic-job" }] },
+    });
+    expect(await (await request("/records?method=jt&stage=sent")).json()).toMatchObject({
+      value: { total: 0, jobs: [] },
+    });
+    expect(await (await request("/records?q=%25")).json()).toMatchObject({
+      value: { total: 0, jobs: [] },
+    });
+    expect(await (await request("/records?size=1&sort=recordedAt&direction=asc")).json()).toMatchObject({
+      value: { total: 2, jobs: [{ id: "historic-job" }] },
+    });
+    const currentRevision = (await (await request()).json<{ value: { revision: number } }>()).value.revision;
     expect((await request("/other-job")).status).toBe(404);
     expect(await (await request("/public-job")).json()).toMatchObject({
       value: { originalText: "synthetic private address", stage: "waiting" },
@@ -89,15 +117,15 @@ it("serves the live D1 board and protected job details through the staff Worker"
     const stream = await request("/events");
     const reader = stream.body!.getReader();
     const decoder = new TextDecoder();
-    expect(decoder.decode((await reader.read()).value)).toContain(`"revision":${overview.value.revision}`);
+    expect(decoder.decode((await reader.read()).value)).toContain(`"revision":${currentRevision}`);
     const claims = await Promise.all([request("/public-job", patch), request("/public-job", patch)]);
     expect(claims.map((response) => response.status).sort()).toEqual([200, 409]);
     let signal = "";
-    for (let attempt = 0; attempt < 3 && !signal.includes(`"revision":${overview.value.revision + 1}`); attempt++) {
+    for (let attempt = 0; attempt < 3 && !signal.includes(`"revision":${currentRevision + 1}`); attempt++) {
       signal += decoder.decode((await reader.read()).value);
     }
     await reader.cancel();
-    expect(signal).toContain(`"revision":${overview.value.revision + 1}`);
+    expect(signal).toContain(`"revision":${currentRevision + 1}`);
     expect(await (await request("/public-job")).json()).toMatchObject({
       value: { stage: "preparing", claimedBy: "dispatch.fixture", version: 2 },
     });

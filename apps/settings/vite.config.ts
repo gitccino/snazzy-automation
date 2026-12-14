@@ -10,6 +10,7 @@ import {
 } from "../../src/settings/schema.ts";
 
 export default defineConfig({
+  resolve: { tsconfigPaths: true },
   server: {
     allowedHosts: [".trycloudflare.com"],
   },

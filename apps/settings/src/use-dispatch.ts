@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import {
   detailSchema,
+  recordsSnapshotSchema,
   revisionSchema,
   snapshotSchema,
   type DispatchSnapshot,
@@ -21,11 +22,13 @@ export class DispatchFailure extends Error {
     );
   }
 }
-export function useDispatch() {
+export function useDispatch(endpoint = "/api/dispatch") {
+  const endpointRef = useRef(endpoint);
+  endpointRef.current = endpoint;
   const [snapshot, setSnapshot] = useState<DispatchSnapshot | null>(null);
   const [connected, setConnected] = useState(false);
   const [error, setError] = useState("");
-  const control = useRef({ ready: false, refresh: async () => {} });
+  const control = useRef({ ready: false, refresh: async (_keepVisible?: boolean) => {} });
   const keepBoardDuringSave = useRef(false);
   useEffect(() => {
     let alive = true;
@@ -42,22 +45,24 @@ export function useDispatch() {
       control.current.ready = false;
       if (alive) setConnected(false);
     };
-    const refresh = async () => {
+    const refresh = async (keepVisible = false) => {
       const request = ++generation;
       snapshotRequest?.abort();
       snapshotRequest = new AbortController();
       fetching = true;
-      if (keepBoardDuringSave.current && open && current) control.current.ready = false;
+      if ((keepVisible || keepBoardDuringSave.current) && open && current) control.current.ready = false;
       else block();
       try {
-        const response = await fetch("/api/dispatch", {
+        const endpoint = endpointRef.current;
+        const response = await fetch(endpoint, {
           cache: "no-store",
           credentials: "same-origin",
           signal: snapshotRequest.signal,
         });
         if (!response.ok) throw new DispatchFailure(response.status);
-        const { value } = success(snapshotSchema).parse(await response.json());
-        if (!alive || request !== generation) return;
+        const schema = endpoint === "/api/dispatch" ? snapshotSchema : recordsSnapshotSchema;
+        const { value } = success(schema).parse(await response.json());
+        if (!alive || request !== generation || endpoint !== endpointRef.current) return;
         if (
           current &&
           value.scope === current.scope &&
@@ -75,7 +80,13 @@ export function useDispatch() {
         setError("");
         control.current.ready =
           open && expected !== null && document.visibilityState !== "hidden";
-        if (control.current.ready) setSnapshot(value);
+        if (control.current.ready) {
+          const params = new URL(endpoint, window.location.origin).searchParams;
+          setSnapshot(endpoint === "/api/dispatch" ? value : {
+            ...value,
+            recordsWindow: { page: Number(params.get("page") ?? 0), size: Number(params.get("size") ?? 20) },
+          });
+        }
         setConnected(control.current.ready);
       } catch (cause) {
         if (!alive || request !== generation) return;
@@ -191,6 +202,12 @@ export function useDispatch() {
       document.removeEventListener("visibilitychange", visibility);
     };
   }, []);
+  const previousEndpoint = useRef(endpoint);
+  useEffect(() => {
+    if (previousEndpoint.current === endpoint) return;
+    previousEndpoint.current = endpoint;
+    void control.current.refresh(true);
+  }, [endpoint]);
   const detail = async (id: string) => {
     if (!control.current.ready) throw new DispatchFailure(503);
     const response = await fetch(`/api/dispatch/${encodeURIComponent(id)}`, {

@@ -7,7 +7,7 @@ export interface Env extends AccessEnv, ApiEnv, DispatchEnv {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const path = new URL(request.url).pathname;
-    const dispatchPage = path === "/dispatch" || path === "/dispatch/";
+    const dispatchPage = ["/dispatch", "/dispatch/", "/dispatch/records", "/dispatch/records/"].includes(path);
     const dispatchEndpoint = path === "/api/dispatch" || path.startsWith("/api/dispatch/");
     let identity: AccessIdentity;
     try {

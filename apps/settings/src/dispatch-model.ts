@@ -22,6 +22,7 @@ export const jobSchema = z.object({
   scheduledAt: timestamp.nullable(),
   recordedAt: timestamp,
   claimedBy: z.string().nullable(),
+  completedAt: timestamp.nullable().optional(),
   version: z.number().int().nonnegative(),
 });
 export const snapshotSchema = z.object({
@@ -30,6 +31,11 @@ export const snapshotSchema = z.object({
   day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   methods: z.array(z.object({ id: z.string(), label: z.string() })),
   jobs: z.array(jobSchema),
+  total: z.number().int().nonnegative().optional(),
+});
+export const recordsSnapshotSchema = snapshotSchema.extend({
+  jobs: z.array(jobSchema.required({ completedAt: true })),
+  total: z.number().int().nonnegative(),
 });
 export const detailSchema = jobSchema.extend({
   originalText: z.string().nullable(),
@@ -40,7 +46,9 @@ export const revisionSchema = snapshotSchema.pick({
   day: true,
 });
 export type DispatchJob = z.infer<typeof jobSchema>;
-export type DispatchSnapshot = z.infer<typeof snapshotSchema>;
+export type DispatchSnapshot = z.infer<typeof snapshotSchema> & {
+  recordsWindow?: { page: number; size: number };
+};
 export type DispatchDetail = z.infer<typeof detailSchema>;
 export type JobPatch = {
   version: number;
@@ -54,7 +62,7 @@ export function bangkokDay(date: Date | string = new Date()): string {
     .slice(0, 10);
 }
 export function jobIsFuture(job: DispatchJob, day: string): boolean {
-  return job.scheduledAt !== null && bangkokDay(job.scheduledAt) > day;
+  return job.stage !== "sent" && job.scheduledAt !== null && bangkokDay(job.scheduledAt) > day;
 }
 export function jobTimestamp(job: DispatchJob): string {
   return job.scheduledAt ?? job.recordedAt;

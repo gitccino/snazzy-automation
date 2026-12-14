@@ -1,5 +1,6 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { z } from "zod";
+import { dispatchRecordsQuery } from "./dispatch-records";
 import { dispatchStages } from "./dispatch-stage";
 import type { Env } from "../env";
 import { loadSettingsSnapshot } from "../settings/runtime";
@@ -59,6 +60,15 @@ export class DispatchService extends WorkerEntrypoint<Env> {
     const scope = await this.scope();
     if (!scope) return failure("dispatch_unavailable");
     const value = await scope.store.board(todayBangkokDate(clock), scope.groups);
+    return ok({ ...value, scope: await scopeKey(scope.groups) });
+  }
+
+  async records(input: unknown) {
+    const query = dispatchRecordsQuery.safeParse(input);
+    if (!query.success) return failure("invalid");
+    const scope = await this.scope();
+    if (!scope) return failure("dispatch_unavailable");
+    const value = await scope.store.records(todayBangkokDate(clock), scope.groups, query.data);
     return ok({ ...value, scope: await scopeKey(scope.groups) });
   }
 
