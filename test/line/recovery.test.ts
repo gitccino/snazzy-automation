@@ -137,8 +137,49 @@ function webhookSetup(productOverrides?: Parameters<typeof setup>[0]) {
   const line = { sendReplyMessages: vi.fn().mockResolvedValue({requestId:null}), replyFlex: vi.fn(), pushMessage: vi.fn(), replyQuotedText: async () => undefined, replyText: vi.fn().mockResolvedValue(undefined), replyButtons: vi.fn(), getGroupMemberProfile: vi.fn().mockResolvedValue({ userId: "U1", displayName: "Mint" }) };
   const d: WebhookDeps = { ...h.d, publicBaseUrl: "https://worker.example", line, allowedGroupId: h.actor.groupId, confirmationEnabled: false, audit: { record: vi.fn() }, triggerDocs: vi.fn(), triggerUpload: vi.fn() };
   const message = (name: string, text: string): SupportedLineEvent => ({ type: "message", webhookEventId: h.source(name), replyToken: `reply-${name}`, source: { type: "group", groupId: h.actor.groupId, userId: h.actor.userId }, message: { id: name, type: "text", text } });
-  return { ...h, d, message, line };
+  return { ...h, d, message, line, inventory: h.d.inventory };
 }
+
+it.each(["ready", "busy"] as const)("replies once when distinct soldout approval taps race with recovery %s", async status => {
+  const h = webhookSetup();
+  h.d.confirmationEnabled = true;
+  await processLineEvents([h.message("sale", `/soldout ${h.productId} THB 100`)], h.d);
+  const pending = (await h.d.repo.findPendingBySourceEvent(h.source("sale")))!;
+  h.line.sendReplyMessages.mockClear();
+
+  const tap = (name: string) => processLineEvents([{
+    type: "postback", source: { ...h.message(name, "").source },
+    webhookEventId: h.source(name), replyToken: `reply-${name}`,
+    postback: { data: `action=soldout&decision=approve&token=${pending.token}` },
+  }], h.d);
+  let markWriting!: () => void;
+  const writing = new Promise<void>(resolve => { markWriting = resolve; });
+  let releaseWrite!: () => void;
+  const release = new Promise<void>(resolve => { releaseWrite = resolve; });
+  const write = h.inventory.updateSaleValues.getMockImplementation()!;
+  h.inventory.updateSaleValues.mockImplementationOnce(async (...args) => {
+    markWriting();
+    await release;
+    await write(...args);
+  });
+  const first = tap("first");
+  await writing;
+  const recoverToken = vi.spyOn(h.d.mutation, "recoverToken").mockResolvedValueOnce({ status });
+  try {
+    await tap("concurrent");
+  } finally {
+    recoverToken.mockRestore();
+    releaseWrite();
+    await first;
+  }
+  await tap("immediate");
+  await tap("first");
+
+  expect(h.writes).toHaveLength(1);
+  expect(h.line.sendReplyMessages.mock.calls).toEqual([
+    ["reply-first", [{ type: "text", text: `บันทึกรายการขาย ${h.productId} เรียบร้อยแล้ว` }]],
+  ]);
+});
 
 it.each([
   { inventoryStatus: "Trade", imageUrl: "https://images.example/product.jpg" },

@@ -304,6 +304,20 @@ it("completes a Dispatch job before recovery and sends one reply across webhook 
   expect(f.airtableCalls()).toHaveLength(0);
 });
 
+it("sends one updated /book card for six distinct taps and Workflow recovery", async () => {
+  const f = await completionFixture();
+  const taps = Array.from({ length: 6 }, () => f.action());
+  await Promise.all(taps.slice(0, 5).map(event => f.route(event)));
+  await f.route(taps[5]!);
+  await f.route(taps[0]!);
+  for (const event of taps) await f.recover(event);
+
+  expect(await f.details()).toMatchObject({ stage: "sent", version: 2 });
+  const replies = f.replies().map(([, init]) => JSON.parse(String(init?.body)).messages);
+  expect(replies.map(messages => messages[0]?.altText ?? messages[0]?.text))
+    .toEqual([expect.stringContaining("เสร็จสิ้น 1")]);
+});
+
 it("recovers a Dispatch completion after the webhook attempt fails before writing the job", async () => {
   const f = await completionFixture();
   const event = f.action();
