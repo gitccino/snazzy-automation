@@ -4,7 +4,12 @@ import type { MessengerDeps } from "../messenger/types";
 import type { AuditLog } from "../db/audit";
 import type { LineCommandErrorRepository } from "../db/line-command-error-repository";
 import type { LineRepository } from "../db/line-repository";
-import { isLikelySlashCommand, recordLineEventError, recordLineRuntimeError } from "./command-error";
+import {
+  classifyBusinessReplyError,
+  isLikelySlashCommand,
+  recordLineEventError,
+  recordLineRuntimeError,
+} from "./command-error";
 import type { IdGenerator } from "../shared/ids";
 import type { Clock } from "../shared/time";
 import type { InventoryClient } from "./airtable-inventory";
@@ -140,22 +145,53 @@ export async function prepareLineReply(
       return { kind: "text", text };
     }
     if (parsed.command.type === "inventory-status") {
-      return prepareInventoryStatus(parsed.command, await actorFor(event, deps.line), event.webhookEventId, deps);
+      const actor = await actorFor(event, deps.line);
+      const reply = await prepareInventoryStatus(parsed.command, actor, event.webhookEventId, deps);
+      const business = classifyBusinessReplyError(reply);
+      if (business) {
+        await recordLineEventError(
+          deps.errorRepo,
+          event,
+          { errorScope: "business", ...business, userDisplayName: actor.displayName },
+          deps.clock,
+        );
+      }
+      return reply;
     }
     if (parsed.command.type !== "soldout" && parsed.command.type !== "revert") {
-      const reply = await handleReadOnlyCommand(parsed.command, deps, event.webhookEventId);
-      return typeof reply === "string" ? { kind: "text", text: reply } : reply;
+      const rawReply = await handleReadOnlyCommand(parsed.command, deps, event.webhookEventId);
+      const reply: CommandReply = typeof rawReply === "string" ? { kind: "text", text: rawReply } : rawReply;
+      const business = classifyBusinessReplyError(reply);
+      if (business) {
+        await recordLineEventError(
+          deps.errorRepo,
+          event,
+          { errorScope: "business", ...business },
+          deps.clock,
+        );
+      }
+      return reply;
     }
     const actor = await actorFor(event, deps.line);
-    return parsed.command.type === "soldout"
-      ? prepareSoldout(
+    const reply = parsed.command.type === "soldout"
+      ? await prepareSoldout(
           parsed.command,
           actor,
           event.webhookEventId,
           deps.confirmationEnabled,
           deps,
         )
-      : prepareRevert(actor, event.webhookEventId, deps);
+      : await prepareRevert(actor, event.webhookEventId, deps);
+    const business = classifyBusinessReplyError(reply);
+    if (business) {
+      await recordLineEventError(
+        deps.errorRepo,
+        event,
+        { errorScope: "business", ...business, userDisplayName: actor.displayName },
+        deps.clock,
+      );
+    }
+    return reply;
   }
   const postback = parsePostback(event.postback.data);
   if (postback === null) {
@@ -173,26 +209,35 @@ export async function prepareLineReply(
     return { kind: "text", text };
   }
   const actor = await actorFor(event, deps.line);
-  if (postback.action === "inventory-status") {
-    return resolveInventoryStatus(postback.decision, postback.token, actor, event.webhookEventId, correlationId, deps);
+  const reply = postback.action === "inventory-status"
+    ? await resolveInventoryStatus(postback.decision, postback.token, actor, event.webhookEventId, correlationId, deps)
+    : postback.action === "soldout"
+      ? await resolveSoldout(
+          postback.decision,
+          postback.token,
+          actor,
+          event.webhookEventId,
+          correlationId,
+          deps,
+        )
+      : await resolveRevert(
+          postback.decision,
+          postback.token,
+          actor,
+          event.webhookEventId,
+          correlationId,
+          deps,
+        );
+  const business = classifyBusinessReplyError(reply);
+  if (business) {
+    await recordLineEventError(
+      deps.errorRepo,
+      event,
+      { errorScope: "business", ...business, userDisplayName: actor.displayName },
+      deps.clock,
+    );
   }
-  return postback.action === "soldout"
-    ? resolveSoldout(
-        postback.decision,
-        postback.token,
-        actor,
-        event.webhookEventId,
-        correlationId,
-        deps,
-      )
-    : resolveRevert(
-        postback.decision,
-        postback.token,
-        actor,
-        event.webhookEventId,
-        correlationId,
-        deps,
-      );
+  return reply;
 }
 
 export async function processLineEvents(
@@ -238,8 +283,19 @@ export async function processLineEvents(
       }
       const deliver = async (reply: CommandReply) => {
         if (isMessengerEvent(event) && deps.messenger && !(await messengerAccessAllowed(event, deps.messenger))) {
+          const text = "⚠️ สิทธิ์หรือการตั้งค่าเปลี่ยนแล้ว กรุณาขอรายการใหม่";
+          await recordLineEventError(
+            deps.errorRepo,
+            event,
+            {
+              errorScope: "business",
+              errorCategory: "access_or_settings_changed",
+              errorMessage: text,
+            },
+            deps.clock,
+          );
           dispatchStarted = true;
-          await deps.line.replyText(event.replyToken, "⚠️ สิทธิ์หรือการตั้งค่าเปลี่ยนแล้ว กรุณาขอรายการใหม่");
+          await deps.line.replyText(event.replyToken, text);
           return;
         }
         await deps.repo.saveEventReply(event.webhookEventId, reply);

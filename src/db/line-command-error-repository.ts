@@ -1,7 +1,7 @@
 import { todayBangkokDate, type Clock } from "../shared/time";
 
 export type LineCommandErrorEventType = "message" | "postback" | "followup";
-export type LineCommandErrorScope = "system" | "user_input";
+export type LineCommandErrorScope = "system" | "user_input" | "business";
 
 export interface LineCommandErrorInput {
   id?: string;
@@ -9,7 +9,9 @@ export interface LineCommandErrorInput {
   occurredAt?: string;
   bangkokDate?: string;
   groupId: string;
+  groupName?: string | null;
   userId: string;
+  userDisplayName?: string | null;
   eventType: LineCommandErrorEventType;
   commandName: string;
   rawInput?: string | null;
@@ -24,7 +26,9 @@ export interface LineCommandErrorRecord {
   occurredAt: string;
   bangkokDate: string;
   groupId: string;
+  groupName: string | null;
   userId: string;
+  userDisplayName: string | null;
   eventType: LineCommandErrorEventType;
   commandName: string;
   rawInput: string | null;
@@ -40,7 +44,7 @@ export interface LineCommandErrorRepository {
   pruneOlderThan(cutoffIso: string): Promise<number>;
 }
 
-const MAX_RAW_INPUT_LENGTH = 500;
+const MAX_RAW_INPUT_LENGTH = 1000;
 const MAX_ERROR_MESSAGE_LENGTH = 1000;
 
 function truncate(value: string, maxLength: number): string {
@@ -63,7 +67,9 @@ interface LineCommandErrorRow {
   occurred_at: string;
   bangkok_date: string;
   group_id: string;
+  group_name: string | null;
   user_id: string;
+  user_display_name: string | null;
   event_type: LineCommandErrorEventType;
   command_name: string;
   raw_input: string | null;
@@ -91,14 +97,16 @@ export function createLineCommandErrorRepository(
         input.errorMessage || input.errorCategory,
         MAX_ERROR_MESSAGE_LENGTH,
       );
+      const groupName = input.groupName?.trim() || null;
+      const userDisplayName = input.userDisplayName?.trim() || null;
 
       await db
         .prepare(
           `INSERT OR IGNORE INTO line_command_errors (
-            id, event_id, occurred_at, bangkok_date, group_id, user_id,
-            event_type, command_name, raw_input, error_scope, error_category,
-            error_message, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            id, event_id, occurred_at, bangkok_date, group_id, group_name,
+            user_id, user_display_name, event_type, command_name, raw_input,
+            error_scope, error_category, error_message, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .bind(
           id,
@@ -106,7 +114,9 @@ export function createLineCommandErrorRepository(
           occurredAt,
           bangkokDate,
           input.groupId,
+          groupName,
           input.userId,
+          userDisplayName,
           input.eventType,
           input.commandName,
           rawInput,
@@ -121,9 +131,9 @@ export function createLineCommandErrorRepository(
     async listByBangkokDate(bangkokDate) {
       const rows = await db
         .prepare(
-          `SELECT id, event_id, occurred_at, bangkok_date, group_id, user_id,
-                  event_type, command_name, raw_input, error_scope, error_category,
-                  error_message, created_at
+          `SELECT id, event_id, occurred_at, bangkok_date, group_id, group_name,
+                  user_id, user_display_name, event_type, command_name, raw_input,
+                  error_scope, error_category, error_message, created_at
            FROM line_command_errors
            WHERE bangkok_date = ?
            ORDER BY occurred_at ASC, id ASC`,
@@ -137,7 +147,9 @@ export function createLineCommandErrorRepository(
         occurredAt: row.occurred_at,
         bangkokDate: row.bangkok_date,
         groupId: row.group_id,
+        groupName: row.group_name ?? null,
         userId: row.user_id,
+        userDisplayName: row.user_display_name ?? null,
         eventType: row.event_type,
         commandName: row.command_name,
         rawInput: row.raw_input,

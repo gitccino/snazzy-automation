@@ -27,7 +27,7 @@ import { createLineReplyRepository } from "../db/line-reply-repository";
 import type { Env } from "../env";
 import { createInventoryClient } from "../line/airtable-inventory";
 import { createLineClient } from "../line/client";
-import { recordLineRuntimeError } from "../line/command-error";
+import { recordLineEventError, recordLineRuntimeError } from "../line/command-error";
 import { commandProcessingFailureText } from "../line/messages";
 import { deliverEventReply } from "../line/reply-delivery";
 import type { DocsTriggerResult, UploadTriggerResult } from "../line/search";
@@ -142,13 +142,35 @@ export async function handleLineRoute(
 
     const dispatch = createDispatchStore(env.DB);
     const dispatchActive = await dispatch.ready();
+    const ingressErrorRepo = createLineCommandErrorRepository(env.DB, {
+      now: () => new Date(receiptTime),
+    });
     for (const event of workflowEvents) {
-      if (dispatchActive && event.type === "message") {
+      if (event.type === "message") {
         const sanitized = sanitizeMessengerEvent(event);
         const parsed = sanitized.type === "message" ? sanitized.messenger : undefined;
-        if (parsed?.ok && (parsed.command.type === "mess-register" || parsed.command.type === "delivery-register")) {
+        if (dispatchActive && parsed?.ok && (parsed.command.type === "mess-register" || parsed.command.type === "delivery-register")) {
           await dispatch.capture({eventId: event.webhookEventId, groupId: event.source.groupId,
             messageId: event.message.id, text: event.message.text});
+        }
+        if (parsed && !parsed.ok) {
+          const text =
+            parsed.code === "invalid_pickup_command"
+              ? "⚠️ ไม่สามารถบันทึกนัดรับได้"
+              : parsed.code === "multiple_pickup_product_ids"
+                ? "⚠️ กรุณาระบุสินค้าเพียงรายการเดียว เช่น /pickup A-100"
+                : "⚠️ ไม่สามารถบันทึกแมสได้";
+          await recordLineEventError(
+            ingressErrorRepo,
+            event,
+            {
+              errorScope: "user_input",
+              errorCategory: parsed.code,
+              errorMessage: text,
+              rawInput: event.message.text,
+            },
+            { now: () => new Date(receiptTime) },
+          );
         }
       }
     }

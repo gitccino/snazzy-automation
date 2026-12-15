@@ -8,7 +8,7 @@ import { prepareLineReply, processLineEvents, type WebhookDeps } from "../../src
 import {
   aggregateLineCommandErrors,
   DAILY_LINE_ERROR_REPORT_CRON,
-  formatDailyLineErrorReport,
+  formatDailyLineErrorReportMessages,
   runDailyLineErrorReport,
 } from "../../src/monitoring/line-error-report";
 import { routeRequest } from "../../src/router";
@@ -26,7 +26,10 @@ function makeDeps(overrides: Partial<WebhookDeps> = {}): WebhookDeps {
   const clock = overrides.clock ?? makeClock("2026-12-15T05:00:00.000Z");
   const ids = { next: () => crypto.randomUUID() };
   return {
-    mutation: {} as never,
+    mutation: {
+      recoverToken: vi.fn(async () => ({ status: "ready" as const })),
+      recoverProduct: vi.fn(async () => ({ status: "ready" as const })),
+    } as never,
     allowedGroupIds: ["C11111111111111111111111111111111"],
     confirmationEnabled: true,
     publicBaseUrl: "https://example.com",
@@ -92,6 +95,53 @@ describe("LINE command error recording", () => {
       errorScope: "user_input",
       errorCategory: "missing_price",
       errorMessage: "⚠️ ไม่พบราคาขาย",
+    });
+  });
+
+  it("records business/state errors (e.g. product not found, expired postback) with actor displayName", async () => {
+    const clock = makeClock("2026-12-15T03:30:00.000Z");
+    const deps = makeDeps({ clock });
+
+    const notFoundReply = await prepareLineReply(
+      {
+        type: "message",
+        webhookEventId: "evt-search-not-found",
+        replyToken: "rt-nf",
+        timestamp: Date.parse("2026-12-15T03:30:00.000Z"),
+        source: { type: "group", groupId: "C11111111111111111111111111111111", userId: "U111" },
+        message: { type: "text", id: "m-nf", text: "/search A-99999" },
+      },
+      deps,
+    );
+    expect(notFoundReply).toEqual({ kind: "text", text: "⚠️ ไม่พบสินค้า A-99999" });
+
+    const expiredPostbackReply = await prepareLineReply(
+      {
+        type: "postback",
+        webhookEventId: "evt-pb-expired",
+        replyToken: "rt-exp",
+        source: { type: "group", groupId: "C11111111111111111111111111111111", userId: "U111" },
+        postback: { data: "action=soldout&decision=approve&token=missing-tok" },
+      },
+      deps,
+    );
+    expect(expiredPostbackReply).toEqual({ kind: "text", text: "⚠️ คำยืนยันหมดอายุหรือถูกใช้แล้ว" });
+
+    const records = await deps.errorRepo!.listByBangkokDate("2026-12-15");
+    expect(records).toHaveLength(2);
+    expect(records.find((r) => r.eventId === "evt-search-not-found")).toMatchObject({
+      eventId: "evt-search-not-found",
+      commandName: "/search",
+      errorScope: "business",
+      errorCategory: "product_not_found",
+      rawInput: "/search A-99999",
+    });
+    expect(records.find((r) => r.eventId === "evt-pb-expired")).toMatchObject({
+      eventId: "evt-pb-expired",
+      commandName: "postback:soldout",
+      errorScope: "business",
+      errorCategory: "confirmation_expired",
+      userDisplayName: "Staff",
     });
   });
 
@@ -220,40 +270,45 @@ describe("LINE command error recording", () => {
 });
 
 describe("Daily LINE error report aggregation, routing, and scheduling", () => {
-  it("aggregates repeated errors by scope, command, and category for the Bangkok day and prunes old rows", async () => {
+  it("aggregates all 3 scopes with full details for the Bangkok day and prunes old rows", async () => {
     const clock = makeClock("2026-12-15T14:00:00.000Z"); // 21:00 Bangkok
     const repo = createLineCommandErrorRepository(bindings.DB, clock);
 
-    // Same-day errors
     await repo.record({
       eventId: "e-1",
       occurredAt: "2026-12-15T02:30:00.000Z", // 09:30 Bangkok
       groupId: "C1",
+      groupName: "Automation snazzy",
       userId: "U1",
+      userDisplayName: "Book",
       eventType: "message",
-      commandName: "/soldout",
-      rawInput: "/soldout A-100",
+      commandName: "/mess",
+      rawInput: "/mess A-100 ส่งสยาม พรุ่งนี้ 25:99 โทร 081-234-5678",
       errorScope: "user_input",
-      errorCategory: "missing_price",
-      errorMessage: "⚠️ ไม่พบราคาขาย",
+      errorCategory: "invalid_messenger_command",
+      errorMessage: "⚠️ ไม่สามารถบันทึกแมสได้",
     });
     await repo.record({
       eventId: "e-2",
       occurredAt: "2026-12-15T04:05:00.000Z", // 11:05 Bangkok
       groupId: "C1",
+      groupName: "Automation snazzy",
       userId: "U2",
+      userDisplayName: "Mint",
       eventType: "message",
-      commandName: "/soldout",
-      rawInput: "/soldout A-200",
-      errorScope: "user_input",
-      errorCategory: "missing_price",
-      errorMessage: "⚠️ ไม่พบราคาขาย",
+      commandName: "/search",
+      rawInput: "/search A-99999",
+      errorScope: "business",
+      errorCategory: "product_not_found",
+      errorMessage: "⚠️ ไม่พบสินค้า A-99999",
     });
     await repo.record({
       eventId: "e-3",
       occurredAt: "2026-12-15T07:20:00.000Z", // 14:20 Bangkok
       groupId: "C1",
+      groupName: "Automation snazzy",
       userId: "U3",
+      userDisplayName: "Ace",
       eventType: "postback",
       commandName: "postback:messenger:complete",
       rawInput: "messenger=complete&token=bad",
@@ -319,15 +374,17 @@ describe("Daily LINE error report aggregation, routing, and scheduling", () => {
     expect(result.bangkokDate).toBe("2026-12-15");
     expect(result.totalErrors).toBe(3);
     expect(result.systemErrors).toBe(1);
-    expect(result.userInputErrors).toBe(2);
+    expect(result.userInputErrors).toBe(1);
+    expect(result.businessErrors).toBe(1);
     expect(result.prunedCount).toBe(1);
     expect(pushMessage).toHaveBeenCalledTimes(1);
-    expect(pushMessage).toHaveBeenCalledWith(targetGroupId, expect.stringContaining("รายงาน Error คำสั่ง LINE ประจำวัน (15/12/2026) [staging]"));
-    expect(result.text).toContain("System / Runtime Errors (1)");
-    expect(result.text).toContain("postback:messenger:complete — line_command_network_failed (1 ครั้ง)");
-    expect(result.text).toContain("User Input / Parsing Errors (2)");
-    expect(result.text).toContain("/soldout — missing_price (2 ครั้ง)");
-    expect(result.text).toContain("09:30, 11:05");
+    expect(result.text).toContain("รายงาน Error คำสั่ง LINE ประจำวัน (15/12/2026) [staging]");
+    expect(result.text).toContain("ระบบ: 1 | พิมพ์คำสั่ง: 1 | สถานะ/เงื่อนไข: 1");
+    expect(result.text).toContain("Automation snazzy (C1)");
+    expect(result.text).toContain("Book (U1)");
+    expect(result.text).toContain("/mess A-100 ส่งสยาม พรุ่งนี้ 25:99 โทร 081-234-5678");
+    expect(result.text).toContain("Business / State Errors (1)");
+    expect(result.text).toContain("Mint (U2)");
   });
 
   it("handles empty days according to configured mode (send all-clear by default, or silent)", async () => {
@@ -454,17 +511,19 @@ describe("Daily LINE error report aggregation, routing, and scheduling", () => {
     });
   });
 
-  it("truncates oversized daily reports safely within LINE 5000-char limit", () => {
-    const manyErrors = Array.from({ length: 80 }, (_, idx) => ({
+  it("chunks oversized daily reports safely within LINE 5000-char limit (max 5 messages)", () => {
+    const manyErrors = Array.from({ length: 120 }, (_, idx) => ({
       id: `id-${idx}`,
       eventId: `evt-${idx}`,
       occurredAt: "2026-12-15T05:00:00.000Z",
       bangkokDate: "2026-12-15",
       groupId: "C1",
-      userId: "U1",
+      groupName: "Automation snazzy",
+      userId: `U${idx}`,
+      userDisplayName: `Staff ${idx}`,
       eventType: "message" as const,
       commandName: `/cmd${idx}`,
-      rawInput: `/cmd${idx} ${"x".repeat(100)}`,
+      rawInput: `/cmd${idx} ${"x".repeat(120)}`,
       errorScope: "user_input" as const,
       errorCategory: `err_${idx}`,
       errorMessage: `Error message ${idx} ${"รายละเอียด ".repeat(10)}`,
@@ -472,8 +531,12 @@ describe("Daily LINE error report aggregation, routing, and scheduling", () => {
     }));
 
     const summary = aggregateLineCommandErrors("2026-12-15", manyErrors);
-    const text = formatDailyLineErrorReport(summary);
-    expect(text.length).toBeLessThanOrEqual(5000);
-    expect(text).toContain("กลุ่ม error");
+    const messages = formatDailyLineErrorReportMessages(summary);
+    expect(messages.length).toBeGreaterThan(1);
+    expect(messages.length).toBeLessThanOrEqual(5);
+    for (const msg of messages) {
+      expect(msg.length).toBeLessThanOrEqual(5000);
+    }
+    expect(messages[messages.length - 1]).toContain("เกินขีดจำกัดข้อความ LINE");
   });
 });

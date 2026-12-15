@@ -23,7 +23,7 @@ import { createLineClient } from "./client";
 import type { CommandReply } from "./soldout";
 import type { LineIngressEvent } from "./types";
 import { commandProcessingFailureText } from "./messages";
-import { recordLineRuntimeError } from "./command-error";
+import { recordLineEventError, recordLineRuntimeError } from "./command-error";
 import { prepareLineReply } from "./webhook";
 import { parseLineCommand } from "./parser";
 
@@ -211,8 +211,20 @@ export class LineCommandWorkflow extends WorkflowEntrypoint<Env, LineCommandWork
         return {kind:'text',text:commandProcessingFailureText};
       }
     });
-    if(event.type!=='queue-trigger' && isMessengerEvent(event) && deps.messenger && !await messengerAccessAllowed(event,deps.messenger))
-      reply={kind:'text',text:'⚠️ สิทธิ์หรือการตั้งค่าเปลี่ยนแล้ว กรุณาขอรายการใหม่'};
+    if(event.type!=='queue-trigger' && isMessengerEvent(event) && deps.messenger && !await messengerAccessAllowed(event,deps.messenger)) {
+      const text = '⚠️ สิทธิ์หรือการตั้งค่าเปลี่ยนแล้ว กรุณาขอรายการใหม่';
+      await recordLineEventError(
+        deps.errorRepo,
+        event,
+        {
+          errorScope: 'business',
+          errorCategory: 'access_or_settings_changed',
+          errorMessage: text,
+        },
+        deps.clock,
+      );
+      reply={kind:'text',text};
+    }
     let queued=false;
     await step.do('record-command-completion',attemptOptions,async()=>{
       queued=await queueStartFailure(reply,deps.clock,deps.publicBaseUrl,true);

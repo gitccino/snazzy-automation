@@ -1,6 +1,6 @@
 import type { SupportedLineEvent } from "../line/types";
 import type { CommandReply } from "../line/soldout";
-import { recordLineEventError } from "../line/command-error";
+import { classifyBusinessReplyError, recordLineEventError } from "../line/command-error";
 import { messengerOverviewCard } from "./card";
 import { bangkokDay, messengerCommandName, sanitizeMessengerEvent } from "./parser";
 import {
@@ -137,5 +137,16 @@ export async function prepareMessengerReply(
       kind: "flex",
       ...messengerOverviewCard(result.overview, deps.clock.now()),
     };
+  if (result.kind === "text") {
+    const business = classifyBusinessReplyError(result);
+    if (business) {
+      await recordLineEventError(
+        deps.errorRepo,
+        event,
+        { errorScope: "business", ...business },
+        deps.clock,
+      );
+    }
+  }
   return result;
 }
