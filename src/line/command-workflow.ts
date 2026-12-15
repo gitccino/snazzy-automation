@@ -23,6 +23,7 @@ import { createLineClient } from "./client";
 import type { CommandReply } from "./soldout";
 import type { LineIngressEvent } from "./types";
 import { commandProcessingFailureText } from "./messages";
+import { recordLineRuntimeError } from "./command-error";
 import { prepareLineReply } from "./webhook";
 import { parseLineCommand } from "./parser";
 
@@ -205,7 +206,10 @@ export class LineCommandWorkflow extends WorkflowEntrypoint<Env, LineCommandWork
     let reply=await step.do('prepare-reply',attemptOptions,async():Promise<CommandReply|null>=>{
       if(event.type==='queue-trigger')return null;
       try { return await prepareLineReply(event,deps); }
-      catch { return {kind:'text',text:commandProcessingFailureText}; }
+      catch (error) {
+        await recordLineRuntimeError(deps.errorRepo, event, error, deps.clock);
+        return {kind:'text',text:commandProcessingFailureText};
+      }
     });
     if(event.type!=='queue-trigger' && isMessengerEvent(event) && deps.messenger && !await messengerAccessAllowed(event,deps.messenger))
       reply={kind:'text',text:'⚠️ สิทธิ์หรือการตั้งค่าเปลี่ยนแล้ว กรุณาขอรายการใหม่'};

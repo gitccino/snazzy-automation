@@ -35,6 +35,7 @@ const fields = {
     .array(id)
     .min(1)
     .refine((ids) => new Set(ids).size === ids.length),
+  LINE_ERROR_REPORT_GROUP_ID: z.string().trim().min(1).nullable().optional(),
   SOLDOUT_CONFIRMATION_ENABLED: z.boolean(),
   FIRST_IMPORT_CUTOFF_DATE: z.iso.datetime().nullable(),
   IMPORT_RETRY_LIMIT: retry,
@@ -69,6 +70,7 @@ export const sectionSchemas = {
     .strictObject({
       MESSENGER_COMPLETION_USER_IDS: fields.MESSENGER_COMPLETION_USER_IDS.unwrap(),
       LINE_ALLOWED_GROUP_IDS: fields.LINE_ALLOWED_GROUP_IDS,
+      LINE_ERROR_REPORT_GROUP_ID: fields.LINE_ERROR_REPORT_GROUP_ID,
       SOLDOUT_CONFIRMATION_ENABLED: fields.SOLDOUT_CONFIRMATION_ENABLED,
     })
     .partial(),
@@ -126,6 +128,7 @@ export type RuntimeSettings = {
   claudeModel: string;
   publicBaseUrl: string;
   lineAllowedGroupIds: string[];
+  lineErrorReportGroupId?: string | null;
   soldoutConfirmationEnabled: boolean;
   firstImportCutoffDate: string | null;
   importRetryLimit: 0 | 5;

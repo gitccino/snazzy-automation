@@ -29,6 +29,9 @@ export function toRuntimeSettings(
     googleDriveFolderId: s.GOOGLE_DRIVE_FOLDER_ID,
     googleTemplateDocId: s.GOOGLE_TEMPLATE_DOC_ID,
     lineAllowedGroupIds: s.LINE_ALLOWED_GROUP_IDS,
+    ...(s.LINE_ERROR_REPORT_GROUP_ID !== undefined
+      ? { lineErrorReportGroupId: s.LINE_ERROR_REPORT_GROUP_ID }
+      : {}),
     soldoutConfirmationEnabled: s.SOLDOUT_CONFIRMATION_ENABLED,
     firstImportCutoffDate: s.FIRST_IMPORT_CUTOFF_DATE,
     importRetryLimit: s.IMPORT_RETRY_LIMIT,

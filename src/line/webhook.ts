@@ -2,7 +2,9 @@ import { renderCommandReply } from "./reply-renderer";
 import { isMessengerEvent, prepareMessengerReply, messengerAccessAllowed } from "../messenger/line";
 import type { MessengerDeps } from "../messenger/types";
 import type { AuditLog } from "../db/audit";
+import type { LineCommandErrorRepository } from "../db/line-command-error-repository";
 import type { LineRepository } from "../db/line-repository";
+import { isLikelySlashCommand, recordLineEventError, recordLineRuntimeError } from "./command-error";
 import type { IdGenerator } from "../shared/ids";
 import type { Clock } from "../shared/time";
 import type { InventoryClient } from "./airtable-inventory";
@@ -22,6 +24,7 @@ import type { LineActor, SupportedLineEvent } from "./types";
 
 export interface WebhookDeps extends ReadOnlyDeps, SoldoutDeps {
   messenger?: MessengerDeps;
+  errorRepo?: LineCommandErrorRepository;
   allowedGroupId?: string;
   allowedGroupIds?: string[];
   confirmationEnabled: boolean;
@@ -88,13 +91,54 @@ export async function prepareLineReply(
   deps: WebhookDeps,
   correlationId = event.webhookEventId,
 ): Promise<CommandReply | null> {
-  if (isMessengerEvent(event)) return prepareMessengerReply(event, deps.messenger);
+  if (isMessengerEvent(event)) {
+    if (!deps.messenger) {
+      const text = "⚠️ กรุณาตั้งค่าตารางแมสเซนเจอร์ก่อนใช้คำสั่งนี้";
+      await recordLineEventError(
+        deps.errorRepo,
+        event,
+        {
+          errorScope: "system",
+          errorCategory: "messenger_not_configured",
+          errorMessage: text,
+        },
+        deps.clock,
+      );
+      return { kind: "text", text };
+    }
+    return prepareMessengerReply(event, deps.messenger);
+  }
   if (event.type === "message") {
     const parsed = parseLineCommand(event.message.text);
-    if (!parsed.ok)
-      return parsed.code === "unknown_command"
-        ? null
-        : { kind: "text", text: parseErrorText(parsed.code) };
+    if (!parsed.ok) {
+      if (parsed.code === "unknown_command") {
+        if (isLikelySlashCommand(event.message.text)) {
+          await recordLineEventError(
+            deps.errorRepo,
+            event,
+            {
+              errorScope: "user_input",
+              errorCategory: "unknown_command",
+              errorMessage: parseErrorText(parsed.code),
+            },
+            deps.clock,
+          );
+        }
+        return null;
+      }
+      const text = parseErrorText(parsed.code);
+      await recordLineEventError(
+        deps.errorRepo,
+        event,
+        {
+          errorScope: "user_input",
+          errorCategory: parsed.code,
+          errorMessage: text,
+        },
+        deps.clock,
+      );
+      return { kind: "text", text };
+    }
     if (parsed.command.type === "inventory-status") {
       return prepareInventoryStatus(parsed.command, await actorFor(event, deps.line), event.webhookEventId, deps);
     }
@@ -114,7 +158,20 @@ export async function prepareLineReply(
       : prepareRevert(actor, event.webhookEventId, deps);
   }
   const postback = parsePostback(event.postback.data);
-  if (postback === null) return { kind: "text", text: "คำยืนยันไม่ถูกต้อง" };
+  if (postback === null) {
+    const text = "คำยืนยันไม่ถูกต้อง";
+    await recordLineEventError(
+      deps.errorRepo,
+      event,
+      {
+        errorScope: "user_input",
+        errorCategory: "invalid_postback",
+        errorMessage: text,
+      },
+      deps.clock,
+    );
+    return { kind: "text", text };
+  }
   const actor = await actorFor(event, deps.line);
   if (postback.action === "inventory-status") {
     return resolveInventoryStatus(postback.decision, postback.token, actor, event.webhookEventId, correlationId, deps);
@@ -197,6 +254,7 @@ export async function processLineEvents(
       const reply = await prepareLineReply(event, deps, correlationId);
       if (reply !== null) await deliver(reply);
     } catch (error) {
+      await recordLineRuntimeError(deps.errorRepo, event, error, deps.clock);
       failures.push(error);
       if (claimed && !dispatchStarted) {
         try {

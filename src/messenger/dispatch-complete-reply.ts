@@ -1,6 +1,7 @@
 import { createLineReplyRepository } from "../db/line-reply-repository";
 import type { Env } from "../env";
 import { createLineClient, LineReplyError } from "../line/client";
+import { recordLineRuntimeError } from "../line/command-error";
 import { retryReplyPersistence } from "../line/reply-delivery";
 import { renderCommandReply } from "../line/reply-renderer";
 import type { CommandReply } from "../line/soldout";
@@ -62,9 +63,15 @@ export async function replyDispatchComplete(
   const messenger = deps.messenger;
   if (!messenger?.dispatch || signal.aborted) return;
   const accessChanged: CommandReply = { kind: "text", text: "⚠️ สิทธิ์หรือการตั้งค่าเปลี่ยนแล้ว กรุณาขอรายการใหม่" };
-  const reply = await messengerAccessAllowed(event, messenger)
-    ? await prepareMessengerReply(event, messenger)
-    : accessChanged;
+  let reply: CommandReply;
+  try {
+    reply = await messengerAccessAllowed(event, messenger)
+      ? await prepareMessengerReply(event, messenger)
+      : accessChanged;
+  } catch (error) {
+    await recordLineRuntimeError(deps.errorRepo, event, error, deps.clock);
+    throw error;
+  }
   const current = await messenger.currentPolicy();
   if (!current.allowedGroupIds.includes(event.source.groupId) || Date.now() >= deadline) return;
   const response = current.completionUserIds.includes(event.source.userId) &&

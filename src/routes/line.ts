@@ -21,11 +21,13 @@ import { captureOperationContext } from "../settings/runtime";
 import { readPendingContext } from "../db/execution-context-repository";
 import type { OperationContext } from "../settings/schema";
 import { createAuditLog } from "../db/audit";
+import { createLineCommandErrorRepository } from "../db/line-command-error-repository";
 import { createLineRepository, hasProcessedLineEvent } from "../db/line-repository";
 import { createLineReplyRepository } from "../db/line-reply-repository";
 import type { Env } from "../env";
 import { createInventoryClient } from "../line/airtable-inventory";
 import { createLineClient } from "../line/client";
+import { recordLineRuntimeError } from "../line/command-error";
 import { commandProcessingFailureText } from "../line/messages";
 import { deliverEventReply } from "../line/reply-delivery";
 import type { DocsTriggerResult, UploadTriggerResult } from "../line/search";
@@ -321,8 +323,9 @@ async function replyToSearch(
 
   const workflowId = `direct-search:${event.webhookEventId}`;
   const deps = await createWebhookDeps(env, workflowId, context);
-  const commandReply = await prepareLineReply(event, deps).catch(error => {
+  const commandReply = await prepareLineReply(event, deps).catch(async error => {
     console.error("LINE search preparation failed", { eventId: event.webhookEventId, error });
+    await recordLineRuntimeError(deps.errorRepo, event, error, deps.clock);
     return { kind: "text", text: commandProcessingFailureText } as const;
   });
 
@@ -378,6 +381,7 @@ export async function createWebhookDeps(
     fetch: fetcher,
   });
   const repo = createLineRepository(env.DB, ids, clock);
+  const errorRepo = createLineCommandErrorRepository(env.DB, clock);
   const inventory = createInventoryClient({
     baseId: config.airtableBaseId,
     tableId: config.airtableProductsTableId,
@@ -499,6 +503,7 @@ export async function createWebhookDeps(
         connection,
         airtable: createMessengerAirtable({ connection, token: env.AIRTABLE_TOKEN, fetch: fetcher }),
         repo: createMessengerRepository(env.DB),
+        errorRepo,
         clock,
         ids,
         profile: (groupId: string, userId: string) => line.getGroupMemberProfile(groupId, userId),
@@ -535,6 +540,7 @@ export async function createWebhookDeps(
     clock,
     ids,
     repo,
+    errorRepo,
     audit: createAuditLog(env.DB, ids, clock),
     inventory,
     lookupAlbum: product => lookupProductAlbum(env.DB, {

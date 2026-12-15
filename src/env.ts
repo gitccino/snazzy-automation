@@ -35,5 +35,7 @@ export interface Env {
   CONFIGURATION_MODE?: "legacy" | "maintenance" | "d1";
   PUBLIC_BASE_URL?: string;
   AIRTABLE_RECAPTURES_TABLE_ID?: string;
+  LINE_ERROR_REPORT_GROUP_ID?: string;
+  LINE_ERROR_REPORT_EMPTY_DAY_MODE?: "send" | "silent";
   ENVIRONMENT?: string;
 }

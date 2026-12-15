@@ -51,10 +51,11 @@
         "ENVIRONMENT": "staging",
         "AIRTABLE_RECAPTURES_TABLE_ID": "tblXQn4E1cfDiVb1y",
         "PUBLIC_BASE_URL": "https://snazzy-automation-staging.clicky-worker.workers.dev",
+        "LINE_ERROR_REPORT_GROUP_ID": "Ccbc56705878d08aedd26bf531995e2bb",
         "GOOGLE_OAUTH_CLIENT_ID": "891460059017-fg9acj1nhbtjb133d6vgoj7ljh8ng5n4.apps.googleusercontent.com"
       },
       "triggers": {
-        "crons": []
+        "crons": ["0 14 * * *"]
       },
       "d1_databases": [
         {
@@ -99,10 +100,11 @@
         "CONFIGURATION_MODE": "d1",
         "ENVIRONMENT": "production",
         "PUBLIC_BASE_URL": "https://snazzy-automation-production.snazzybrandnamedev.workers.dev",
+        "LINE_ERROR_REPORT_GROUP_ID": "Ccbc56705878d08aedd26bf531995e2bb",
         "GOOGLE_OAUTH_CLIENT_ID": "235458426284-5d40epfpei5f29u8svlcfi8e3qvqsedk.apps.googleusercontent.com"
       },
       "triggers": {
-        "crons": []
+        "crons": ["0 14 * * *"]
       },
       "d1_databases": [
         {
