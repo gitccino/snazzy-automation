@@ -9,7 +9,7 @@ import { createTestEnv, testEnv } from "../helpers/env";
 import type { Env } from "../../src/env";
 import type { LineIngressEvent, LinePostbackEvent, LineTextEvent } from "../../src/line/types";
 import type { OperationContext } from "../../src/settings/schema";
-import { delivery } from "../messenger/fixtures";
+import { delivery, record } from "../messenger/fixtures";
 const staff = "U" + "a".repeat(32);
 const db = testEnv().DB;
 const store = createDispatchStore(db);
@@ -63,11 +63,12 @@ function fixture() {
     deps.messenger.clock = {now:()=>new Date("2026-11-14T01:00:00Z")};
     return prepareMessengerReply(saved.params.event,deps.messenger);
   }
-  async function workflow(index = queued.length - 1) {
+  async function workflow(index = queued.length - 1, beforeStep?: (name: string) => void) {
     const saved = queued[index];
     if (!saved) throw new Error("missing_queue_event");
     const step = {
-      async do(_name: string, optionsOrCallback: unknown, callback?: () => Promise<unknown>) {
+      async do(name: string, optionsOrCallback: unknown, callback?: () => Promise<unknown>) {
+        beforeStep?.(name);
         return (callback ?? optionsOrCallback as () => Promise<unknown>)();
       },
     };
@@ -256,7 +257,7 @@ async function completionFixture() {
   const f = fixture();
   await f.route(f.event("/mess A-2 แมสเลย"));
   await f.run();
-  await f.route(f.event("/mess-overview"));
+  await f.route(f.event("/book"));
   await f.run();
   const [job] = (await store.board("2026-11-14", ["CtestGroup"])).jobs;
   if (!job) throw new Error("missing_job");
@@ -302,6 +303,92 @@ it("completes a Dispatch job before recovery and sends one reply across webhook 
   expect(await f.details()).toMatchObject({ stage: "sent", version: 2 });
   expect(f.replies()).toHaveLength(1);
   expect(f.airtableCalls()).toHaveLength(0);
+});
+
+it("sends one updated /book card for six distinct taps and Workflow recovery", async () => {
+  const f = await completionFixture();
+  const taps = Array.from({ length: 6 }, () => f.action());
+  await Promise.all(taps.slice(0, 5).map(event => f.route(event)));
+  await f.route(taps[5]!);
+  await f.route(taps[0]!);
+  for (const event of taps) await f.recover(event);
+
+  expect(await f.details()).toMatchObject({ stage: "sent", version: 2 });
+  const replies = f.replies().map(([, init]) => JSON.parse(String(init?.body)).messages);
+  expect(replies.map(messages => messages[0]?.altText ?? messages[0]?.text))
+    .toEqual([expect.stringContaining("เสร็จสิ้น 1")]);
+});
+
+it("lets Workflow recover the original /book reply when the direct refresh runs past its deadline", async () => {
+  const f = await completionFixture();
+  let markRefreshing!: () => void;
+  const refreshing = new Promise<void>(resolve => { markRefreshing = resolve; });
+  let resumeRefresh!: () => void;
+  const refreshGate = new Promise<void>(resolve => { resumeRefresh = resolve; });
+  const fetch = f.providers.getMockImplementation()!;
+  let paused = false;
+  f.providers.mockImplementation(async (url, init) => {
+    if (!paused && String(url).endsWith("/summary")) {
+      paused = true;
+      markRefreshing();
+      await refreshGate;
+    }
+    return fetch(url, init);
+  });
+  const original = { ...f.action(), replyToken: "original-reply" };
+  const direct = f.route(original);
+  await refreshing;
+  try {
+    expect(await f.details()).toMatchObject({ stage: "sent", version: 2 });
+    await f.route({ ...f.action(), replyToken: "duplicate-reply" });
+    expect(f.replies()).toHaveLength(0);
+    await f.recover(original);
+  } finally {
+    resumeRefresh();
+    await direct;
+  }
+  const replies = f.replies().map(([, init]) => JSON.parse(String(init?.body)));
+  expect(replies).toEqual([{
+    replyToken: "original-reply",
+    messages: [expect.objectContaining({ type: "flex", altText: expect.stringContaining("เสร็จสิ้น 1") })],
+  }]);
+  expect(await f.details()).toMatchObject({ stage: "sent", version: 2 });
+});
+
+it("keeps /book completion available for a fresh card after a stale button", async () => {
+  const f = await completionFixture();
+  const job = (await f.details())!;
+  expect(await store.edit(job.id, ["CtestGroup"], { version: job.version, stage: "preparing" },
+    { id: staff, name: "Staff" }, "2026-11-14T01:00:00.000Z")).toBe("updated");
+  await f.route(f.action());
+  expect(await f.details()).toMatchObject({ stage: "preparing", version: 2 });
+
+  await f.route(f.event("/book"));
+  const card = await f.run();
+  const token = /messenger=complete&token=([-A-Za-z0-9]+)/.exec(JSON.stringify(card))?.[1];
+  if (!token) throw new Error("missing_current_completion_button");
+  await f.route({ ...f.action(), postback: { data: `messenger=complete&token=${token}` } });
+  expect(await f.details()).toMatchObject({ stage: "sent", version: 3 });
+  const replies = f.replies().map(([, init]) => JSON.parse(String(init?.body)).messages[0]);
+  expect(replies).toEqual([
+    { type: "text", text: expect.stringContaining("ข้อมูลรายการเปลี่ยนแล้ว") },
+    expect.objectContaining({ type: "flex", altText: expect.stringContaining("เสร็จสิ้น 1") }),
+  ]);
+
+  await f.route(f.event("/mess A-3 แมสเลย"));
+  await f.run();
+  await f.route(f.event("/book"));
+  const nextCard = await f.run();
+  const nextButton = /messenger=complete&token=([-A-Za-z0-9]+)/.exec(JSON.stringify(nextCard))?.[0];
+  if (!nextButton) throw new Error("missing_next_completion_button");
+  await f.route({ ...f.action(), postback: { data: nextButton } });
+  const board = await store.board("2026-11-14", ["CtestGroup"]);
+  expect(board.jobs).toEqual(expect.arrayContaining([
+    expect.objectContaining({ productId: "A-2", stage: "sent", version: 3 }),
+    expect.objectContaining({ productId: "A-3", stage: "sent", version: 2 }),
+  ]));
+  const [, init] = f.replies().at(-1)!;
+  expect(JSON.parse(String(init?.body)).messages[0].altText).toContain("เสร็จสิ้น 2");
 });
 
 it("recovers a Dispatch completion after the webhook attempt fails before writing the job", async () => {
@@ -352,4 +439,139 @@ it("requires durable recovery before completing and never repeats an ambiguous L
   await f.route(first);
   expect(f.replies()).toHaveLength(1);
   expect(f.airtableCalls()).toHaveLength(0);
+});
+
+
+async function legacyCompletionFixture() {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-11-14T04:00:00Z"));
+  await db.prepare("UPDATE dispatch_meta SET active=0 WHERE id=1").run();
+  const f = fixture();
+  const row = record({ ...delivery, id: crypto.randomUUID(), recordId: crypto.randomUUID(), sourceGroupId: "CtestGroup" });
+  const write = vi.fn(async (fields: object) => {
+    Object.assign(row.fields, fields);
+    return Response.json(row);
+  });
+  const get = vi.fn(async () => Response.json(row));
+  const fallback = f.providers.getMockImplementation()!;
+  f.providers.mockImplementation(async (raw, init) => {
+    const url = new URL(String(raw));
+    if (url.pathname.endsWith(`/tblMess/${row.id}`))
+      return init?.method === "PATCH" ? write(JSON.parse(String(init.body)).fields) : get();
+    if (url.pathname.endsWith("/tblMess")) return Response.json({ records: [row] });
+    return fallback(raw, init);
+  });
+  async function book() {
+    await f.route(f.event("/book"));
+    await f.workflow();
+    const data = /messenger=complete&token=([-A-Za-z0-9]+)/.exec(JSON.stringify(f.replies().at(-1)))?.[0];
+    if (!data) throw new Error("missing_legacy_completion_button");
+    return data;
+  }
+  function tap(data: string, userId = staff): LinePostbackEvent {
+    const id = crypto.randomUUID();
+    return {
+      type: "postback", webhookEventId: id, replyToken: id,
+      source: { type: "group", groupId: "CtestGroup", userId }, postback: { data },
+    };
+  }
+  async function run(event: LinePostbackEvent, beforeStep?: (name: string) => void) {
+    expect((await f.route(event)).status).toBe(200);
+    const index = f.queued.findIndex(item => item.params.event.webhookEventId === event.webhookEventId);
+    expect(f.queued[index]?.params.directDispatchComplete).toBeUndefined();
+    return f.workflow(index, beforeStep);
+  }
+  return { ...f, book, tap, run, row, get, write };
+}
+
+it("sends one legacy /book card across competing claims, an in-flight write and later taps", async () => {
+  const f = await legacyCompletionFixture();
+  const button = await f.book();
+  const anotherButton = await f.book();
+  f.providers.mockClear();
+  const taps = Array.from({ length: 6 }, (_, i) => f.tap(i % 2 ? button : anotherButton));
+  let releaseReads!: () => void;
+  const readsReady = new Promise<void>(resolve => { releaseReads = resolve; });
+  let initialReads = 0;
+  f.get.mockImplementation(async () => {
+    const result = Response.json(f.row);
+    if (++initialReads <= 5) {
+      if (initialReads === 5) releaseReads();
+      await readsReady;
+    }
+    return result;
+  });
+  let releaseWrite!: () => void;
+  const writeReady = new Promise<void>(resolve => { releaseWrite = resolve; });
+  const write = f.write.getMockImplementation()!;
+  f.write.mockImplementation(async fields => {
+    await writeReady;
+    return write(fields);
+  });
+  const concurrent = taps.slice(0, 5).map(event => f.run(event));
+  try {
+    await Promise.race(concurrent);
+  } finally {
+    releaseWrite();
+    await Promise.all(concurrent);
+  }
+  await f.run(taps[5]!);
+  await f.run(taps[0]!);
+
+  expect(f.row.fields.Status).toBe("Done");
+  expect(f.write).toHaveBeenCalledTimes(1);
+  expect(f.replies().map(reply => reply.messages[0].altText ?? reply.messages[0].text)).toEqual([
+    expect.stringContaining("เสร็จสิ้น 1"),
+  ]);
+});
+
+it("reserves recovery for the original legacy /book event and accepts a fresh button after reopening", async () => {
+  const f = await legacyCompletionFixture();
+  const button = await f.book();
+  f.providers.mockClear();
+  const owner = f.tap(button);
+  await expect(f.run(owner, name => {
+    if (name === "record-command-completion") throw new Error("workflow interrupted");
+  })).rejects.toThrow("workflow interrupted");
+  expect(f.row.fields.Status).toBe("Done");
+  expect(f.replies()).toHaveLength(0);
+
+  await f.run(f.tap(button));
+  await f.run(owner);
+  await f.run(owner);
+  expect(f.replies().map(reply => reply.replyToken)).toEqual([owner.replyToken]);
+
+  f.row.fields.Status = "Pending";
+  await f.run(f.tap(button));
+  expect(f.replies().at(-1)?.messages[0].text).toContain("/mess-overview");
+  expect(f.write).toHaveBeenCalledTimes(1);
+
+  const reopened = await f.book();
+  const next = f.tap(reopened);
+  f.providers.mockClear();
+  await f.run(next);
+  await f.run(f.tap(reopened));
+  expect(f.write).toHaveBeenCalledTimes(2);
+  expect(f.replies().map(reply => reply.replyToken)).toEqual([next.replyToken]);
+});
+
+it("warns the legacy /book owner about an unconfirmed write and still rejects unauthorized taps", async () => {
+  const f = await legacyCompletionFixture();
+  const button = await f.book();
+  f.providers.mockClear();
+  const denied = f.tap(button, "U" + "b".repeat(32));
+  await f.run(denied);
+  expect(f.write).not.toHaveBeenCalled();
+
+  f.write.mockRejectedValueOnce(new Error("Airtable write response lost"));
+  const owner = f.tap(button);
+  await f.run(owner);
+  await f.run(f.tap(button));
+
+  expect(f.row.fields.Status).toBe("Pending");
+  expect(f.write).toHaveBeenCalledTimes(1);
+  expect(f.replies().map(reply => [reply.replyToken, reply.messages[0].text])).toEqual([
+    [denied.replyToken, expect.stringContaining("สิทธิ์")],
+    [owner.replyToken, expect.stringContaining("ยังยืนยัน")],
+  ]);
 });

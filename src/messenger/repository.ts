@@ -139,14 +139,17 @@ export function createMessengerRepository(db: D1Database) {
       const intent = completionIntent(row);
       return { created, intent };
     },
-    async beginDispatch(id: string) {
+    async beginDispatch(id: string, completionEventId?: string) {
       return (
         (
           await db
             .prepare(
-              "UPDATE messenger_write_intents SET phase='dispatched' WHERE id=? AND phase='prepared'",
+              `UPDATE messenger_write_intents
+               SET phase='dispatched',
+                   payload_json=CASE WHEN ? IS NULL THEN payload_json ELSE json_set(payload_json, '$.completionEventId', ?) END
+               WHERE id=? AND phase='prepared'`,
             )
-            .bind(id)
+            .bind(completionEventId ?? null, completionEventId ?? null, id)
             .run()
         ).meta.changes === 1
       );

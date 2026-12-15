@@ -137,8 +137,82 @@ function webhookSetup(productOverrides?: Parameters<typeof setup>[0]) {
   const line = { sendReplyMessages: vi.fn().mockResolvedValue({requestId:null}), replyFlex: vi.fn(), pushMessage: vi.fn(), replyQuotedText: async () => undefined, replyText: vi.fn().mockResolvedValue(undefined), replyButtons: vi.fn(), getGroupMemberProfile: vi.fn().mockResolvedValue({ userId: "U1", displayName: "Mint" }) };
   const d: WebhookDeps = { ...h.d, publicBaseUrl: "https://worker.example", line, allowedGroupId: h.actor.groupId, confirmationEnabled: false, audit: { record: vi.fn() }, triggerDocs: vi.fn(), triggerUpload: vi.fn() };
   const message = (name: string, text: string): SupportedLineEvent => ({ type: "message", webhookEventId: h.source(name), replyToken: `reply-${name}`, source: { type: "group", groupId: h.actor.groupId, userId: h.actor.userId }, message: { id: name, type: "text", text } });
-  return { ...h, d, message, line };
+  return { ...h, d, message, line, inventory: h.d.inventory };
 }
+
+it.each(["ready", "busy"] as const)("replies once when distinct soldout approval taps race with recovery %s", async status => {
+  const h = webhookSetup();
+  h.d.confirmationEnabled = true;
+  await processLineEvents([h.message("sale", `/soldout ${h.productId} THB 100`)], h.d);
+  const pending = (await h.d.repo.findPendingBySourceEvent(h.source("sale")))!;
+  h.line.sendReplyMessages.mockClear();
+
+  const tap = (name: string, timestamp = h.d.clock.now().getTime()) => processLineEvents([{
+    type: "postback", source: h.message(name, "").source,
+    webhookEventId: h.source(name), replyToken: `reply-${name}`,
+    timestamp,
+    postback: { data: `action=soldout&decision=approve&token=${pending.token}` },
+  }], h.d);
+  let markWriting!: () => void;
+  const writing = new Promise<void>(resolve => { markWriting = resolve; });
+  let releaseWrite!: () => void;
+  const release = new Promise<void>(resolve => { releaseWrite = resolve; });
+  const write = h.inventory.updateSaleValues.getMockImplementation()!;
+  h.inventory.updateSaleValues.mockImplementationOnce(async (...args) => {
+    markWriting();
+    await release;
+    await write(...args);
+  });
+  const first = tap("first");
+  await writing;
+  const recoverToken = vi.spyOn(h.d.mutation, "recoverToken").mockResolvedValueOnce({ status });
+  try {
+    await tap("concurrent");
+  } finally {
+    recoverToken.mockRestore();
+    releaseWrite();
+    await first;
+  }
+  await tap("immediate");
+  const timestamp = h.d.clock.now().getTime() + 500;
+  h.setTime("2026-09-01T10:00:02.000Z");
+  await tap("processed-late", timestamp);
+  await tap("first");
+
+  expect(h.writes).toHaveLength(1);
+  expect(h.line.sendReplyMessages.mock.calls).toEqual([
+    ["reply-first", [{ type: "text", text: `บันทึกรายการขาย ${h.productId} เรียบร้อยแล้ว` }]],
+  ]);
+  await tap("late");
+  expect(h.line.sendReplyMessages).toHaveBeenLastCalledWith("reply-late", [
+    { type: "text", text: "⚠️ คำยืนยันหมดอายุหรือถูกใช้แล้ว" },
+  ]);
+  expect(h.writes).toHaveLength(1);
+});
+
+it("scopes sale approval deduplication to the confirmation and its group", async () => {
+  const first = setup();
+  const second = setup();
+  const actor = first.actor;
+  const firstConfirmation = await prepareSoldout(
+    { productId: first.productId, soldPrice: 100 }, actor, first.source("sale"), true, first.d,
+  );
+  const secondConfirmation = await prepareSoldout(
+    { productId: second.productId, soldPrice: 200 }, actor, second.source("sale"), true, second.d,
+  );
+  if (firstConfirmation.kind !== "buttons" || secondConfirmation.kind !== "buttons")
+    throw new Error("missing_sale_confirmation");
+
+  const firstToken = new URLSearchParams(firstConfirmation.approveData).get("token")!;
+  const secondToken = new URLSearchParams(secondConfirmation.approveData).get("token")!;
+  await resolveSoldout("approve", firstToken, actor, first.source("approve"), "corr-first", first.d);
+  expect(await resolveSoldout("approve", firstToken, second.actor, second.source("foreign"), "corr-foreign", first.d))
+    .toEqual({ kind: "text", text: "⚠️ คำยืนยันหมดอายุหรือถูกใช้แล้ว" });
+  expect(await resolveSoldout("approve", secondToken, actor, second.source("approve"), "corr-second", second.d))
+    .toMatchObject({ kind: "text", text: expect.stringContaining(second.productId) });
+  expect(first.writes).toHaveLength(1);
+  expect(second.writes).toHaveLength(1);
+});
 
 it.each([
   { inventoryStatus: "Trade", imageUrl: "https://images.example/product.jpg" },
