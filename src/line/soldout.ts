@@ -18,6 +18,7 @@ import type {
   SaleValues,
 } from "./types";
 import type { SearchCardReply } from "./search-card";
+import type { InventoryStatusCommand } from "./inventory-status-rules";
 
 export type CommandReply = (
   | { kind: "quoted-text"; text: string; quoteToken: string }
@@ -35,6 +36,14 @@ export type CommandReply = (
       rejectData: string;
       sale?: { productId: string; soldPrice: number; imageUrl?: string | null };
       revert?: { productId: string; before: SaleValues; after: SaleValues };
+      statusChange?: {
+        command: InventoryStatusCommand;
+        productId: string;
+        fromStatus: string;
+        toStatus: string;
+        imageUrl?: string | null;
+        brandName?: string | null;
+      };
     }
 ) & { recoveryWarning?: string };
 

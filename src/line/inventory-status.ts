@@ -2,11 +2,23 @@ import { OperationalError } from "../shared/errors";
 import { inventoryStatusCommands, type InventoryStatusCommand } from "./inventory-status-rules";
 import { actorText, notFoundText } from "./messages";
 import type { CommandReply, SoldoutDeps } from "./soldout";
-import type { LineActor, PendingLineCommand, SaleValues } from "./types";
+import type { InventoryProduct, LineActor, PendingLineCommand, SaleValues } from "./types";
 
-function confirmation(pending: PendingLineCommand): CommandReply {
+function confirmation(
+  pending: PendingLineCommand,
+  command: InventoryStatusCommand,
+  product?: Pick<InventoryProduct, "imageUrl" | "brandName"> | null,
+): CommandReply {
   return {
     kind: "buttons",
+    statusChange: {
+      command,
+      productId: pending.productId,
+      fromStatus: pending.before.inventoryStatus,
+      toStatus: pending.after.inventoryStatus,
+      imageUrl: product?.imageUrl ?? null,
+      brandName: product?.brandName ?? null,
+    },
     text: `ยืนยันเปลี่ยนสถานะ ${pending.productId} จาก ${pending.before.inventoryStatus} เป็น ${pending.after.inventoryStatus}`,
     approveData: `action=inventory-status&decision=approve&token=${pending.token}`,
     rejectData: `action=inventory-status&decision=reject&token=${pending.token}`,
@@ -33,7 +45,9 @@ export async function prepareInventoryStatus(
 ): Promise<CommandReply> {
   const existing = await deps.repo.findPendingBySourceEvent(sourceEventId);
   if (existing) {
-    return existing.status === "pending" ? confirmation(existing) : expired();
+    if (existing.status !== "pending") return expired();
+    const product = await deps.inventory.findByProductId(existing.productId);
+    return confirmation(existing, input.command, product);
   }
 
   const recovery = await deps.mutation.recover(input.productId, requester.groupId);
@@ -69,7 +83,7 @@ export async function prepareInventoryStatus(
     expiresAt: new Date(deps.clock.now().getTime() + 10 * 60_000).toISOString(),
   });
   if (!pending) return busy();
-  return { ...confirmation(pending), recoveryWarning: recovery.warning };
+  return { ...confirmation(pending, input.command, product), recoveryWarning: recovery.warning };
 }
 
 export async function resolveInventoryStatus(
