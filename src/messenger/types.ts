@@ -87,6 +87,7 @@ export type RegistrationIntent = {
   day: string;
 };
 export type CompletionIntent = {
+  completionEventId?: string;
   previousObservedIntentId?: string | null;
   id: string;
   phase: "prepared" | "dispatched" | "observed";

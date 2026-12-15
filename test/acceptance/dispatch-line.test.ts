@@ -490,27 +490,29 @@ it("sends one legacy /book card across competing claims, an in-flight write and 
   const anotherButton = await f.book();
   f.providers.mockClear();
   const taps = Array.from({ length: 6 }, (_, i) => f.tap(i % 2 ? button : anotherButton));
-  const releaseReads = Promise.withResolvers<void>();
+  let releaseReads!: () => void;
+  const readsReady = new Promise<void>(resolve => { releaseReads = resolve; });
   let initialReads = 0;
   f.get.mockImplementation(async () => {
     const result = Response.json(f.row);
     if (++initialReads <= 5) {
-      if (initialReads === 5) releaseReads.resolve();
-      await releaseReads.promise;
+      if (initialReads === 5) releaseReads();
+      await readsReady;
     }
     return result;
   });
-  const releaseWrite = Promise.withResolvers<void>();
+  let releaseWrite!: () => void;
+  const writeReady = new Promise<void>(resolve => { releaseWrite = resolve; });
   const write = f.write.getMockImplementation()!;
   f.write.mockImplementation(async fields => {
-    await releaseWrite.promise;
+    await writeReady;
     return write(fields);
   });
   const concurrent = taps.slice(0, 5).map(event => f.run(event));
   try {
     await Promise.race(concurrent);
   } finally {
-    releaseWrite.resolve();
+    releaseWrite();
     await Promise.all(concurrent);
   }
   await f.run(taps[5]!);

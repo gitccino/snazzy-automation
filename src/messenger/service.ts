@@ -350,15 +350,23 @@ export async function handleMessengerAction(
     !policy.completionUserIds.includes(actor.userId)
   )
     return message("⚠️ คุณไม่มีสิทธิ์ทำเครื่องหมายรายการนี้ว่าเสร็จสิ้น");
-  const prior =
-    action.kind === "complete"
-      ? await deps.repo.findCompletion(deps.connection, binding.recordId)
-      : null;
+  const findCompletion = () => deps.repo.findCompletion(deps.connection, binding.recordId);
+  const prior = action.kind === "complete" ? await findCompletion() : null;
+  const bindingCycle = binding.completionCycle ?? null;
+  const isDuplicate = (intent: CompletionIntent | null) =>
+    !!actor.eventId &&
+    !!intent?.completionEventId &&
+    intent.completionEventId !== actor.eventId &&
+    (intent.previousObservedIntentId ?? null) === bindingCycle;
   let d: Delivery | null;
   try {
     d = await (deps.dispatch ?? deps.airtable).get(binding.recordId);
   } catch (error) {
-    if (prior && prior.phase !== "prepared") return uncertain();
+    const current = !deps.dispatch && action.kind === "complete" && actor.eventId
+      ? await findCompletion()
+      : prior;
+    if (isDuplicate(current)) return { kind: "silent" };
+    if (current && current.phase !== "prepared") return uncertain();
     throw error;
   }
   if (!d || !sameTask(d, binding)) return unavailable();
@@ -402,15 +410,22 @@ export async function handleMessengerAction(
       if (binding.dispatchVersion !== undefined && d.version !== binding.dispatchVersion + 1) return stale();
       if (actor.eventId && actor.eventId !== d.completionEventId) return { kind: "silent" };
     }
-    if (prior && confirmsCompletion(d, prior))
-      await recordConfirmedObservation(prior.id, d.recordId, deps);
+    const current = deps.dispatch ? prior : await findCompletion();
+    if (current && confirmsCompletion(d, current)) {
+      if (current.phase !== "observed")
+        await recordConfirmedObservation(current.id, d.recordId, deps);
+      if (current.completionEventId && (current.previousObservedIntentId ?? null) !== bindingCycle)
+        return stale();
+    }
+    if (isDuplicate(current)) return { kind: "silent" };
     return refreshed();
   }
   const cycle =
     prior?.phase === "observed"
       ? prior.id
       : (prior?.previousObservedIntentId ?? null);
-  if ((binding.completionCycle ?? null) !== cycle) return stale();
+  if (bindingCycle !== cycle) return stale();
+  if (isDuplicate(prior)) return { kind: "silent" };
   if (prior?.phase === "dispatched") return uncertain();
   const profile = await deps.profile(actor.groupId, actor.userId);
   if (!profile.displayName.trim())
@@ -428,13 +443,16 @@ export async function handleMessengerAction(
     },
   });
   if ((intent.previousObservedIntentId ?? null) !== cycle) return stale();
+  if (isDuplicate(intent)) return { kind: "silent" };
   if (intent.phase === "observed") return stale();
   // Re-read before the sole dispatch; another accepted action or Airtable edit may have completed it.
   let observed: Delivery | null;
   try {
     observed = await deps.airtable.get(intent.recordId);
   } catch (error) {
-    if (intent.phase !== "prepared") return uncertain();
+    const current = actor.eventId ? await findCompletion() : intent;
+    if (isDuplicate(current)) return { kind: "silent" };
+    if (current && current.phase !== "prepared") return uncertain();
     throw error;
   }
   if (!observed || !sameTask(observed, binding)) return unavailable();
@@ -446,7 +464,7 @@ export async function handleMessengerAction(
   ) return unavailable();
   if (
     observed.status !== "Done" &&
-    (await deps.repo.beginDispatch(intent.id))
+    (await deps.repo.beginDispatch(intent.id, actor.eventId))
   ) {
     try {
       observed = await deps.airtable.complete(
@@ -460,6 +478,8 @@ export async function handleMessengerAction(
         return uncertain();
       }
     }
+  } else if (actor.eventId && isDuplicate(await findCompletion())) {
+    return { kind: "silent" };
   }
   if (!observed || !sameTask(observed, binding) || observed.status !== "Done")
     return uncertain();
