@@ -18,7 +18,7 @@ export function validDay(day: string): boolean {
   return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === day;
 }
 export function messengerCommandName(text: string) {
-  const name = /^\S+/.exec(text.trim())?.[0];
+  const name = /^\S+/.exec(text.toLowerCase().trim())?.[0];
   if (name === "/book" || name === "/tipwan") return "/mess-overview";
   if (name === "/mess" || name === "/delivery" || name === "/pickup" || name === "/mess-overview")
     return name;
@@ -28,7 +28,7 @@ export function parseMessengerCommand(
   text: string,
   eventTimestamp: number,
 ): MessengerInput | null {
-  text = text.trim();
+  text = text.toLowerCase().trim();
   const name = messengerCommandName(text);
   if (!name) return null;
   const error: MessengerInput = name === "/pickup" ? { ok: false, code: "invalid_pickup_command" } : invalid;

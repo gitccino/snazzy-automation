@@ -296,3 +296,42 @@ it.each([
     code: "invalid_messenger_command",
   });
 });
+
+it.each([
+  ["/Mess แมสเลย A-1234  ", { ok: true, command: { type: "mess-register", productId: "A-1234", scheduledAt: "2026-11-13T16:59:00.000Z", scheduleType: "Immediate" } }],
+  ["/DELIVERY A-1234 ", { ok: true, command: { type: "delivery-register", productId: "A-1234" } }],
+  ["/Pickup A-1234  ", { ok: true, command: { type: "delivery-register", productId: "A-1234", methodId: "pickup" } }],
+  ["/Mess-Overview 2  ", { ok: true, command: { type: "mess-overview", day: "2026-11-13", page: 2 } }],
+  ["/Book  ", { ok: true, command: { type: "mess-overview", day: "2026-11-13", page: 1 } }],
+  ["/Tipwan 2 ", { ok: true, command: { type: "mess-overview", day: "2026-11-13", page: 2 } }],
+])("parses mixed-case messenger command %s", (text, expected) => {
+  expect(parseMessengerCommand(text, ts)).toEqual(expected);
+});
+
+it.each(["/Booking", "/Book-now", "/Book2", "/Tipwan2", "/Tipwan-now", "/Pickup2 A-100"])(
+  "ignores mixed-case similar prefixes: %s",
+  (text) => {
+    expect(parseMessengerCommand(text, ts)).toBeNull();
+  },
+);
+
+it("sanitizes mixed-case messenger commands to lowercase command name", () => {
+  const [event] = parseSupportedLineEvents({
+    events: [
+      {
+        type: "message",
+        timestamp: ts,
+        webhookEventId: "e-mixed",
+        replyToken: "r",
+        source: { type: "group", groupId: "g", userId: "u" },
+        message: { type: "text", id: "m", text: "/Mess\nแมสเลย A-1\n065 663 5369" },
+      },
+    ],
+  });
+  const safe = sanitizeMessengerEvent(event!);
+  expect(safe).toMatchObject({
+    message: { id: "m", text: "/mess" },
+    messenger: { ok: true, command: { type: "mess-register", productId: "A-1" } },
+  });
+  expect(JSON.stringify(safe)).not.toContain("065 663 5369");
+});

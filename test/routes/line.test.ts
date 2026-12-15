@@ -212,6 +212,12 @@ it('persists only metadata for conversation, stickers and actorless command-look
  const events=parseLineIngressEvents({events:[raw({type:'text',id:'m',text:'private conversation'},'U1'),raw({type:'sticker',id:'secret-media-id',packageId:'private'},'U2'),raw({type:'text',id:'m3',text:'/soldout A-1 THB 100'})]});
  expect(events).toHaveLength(3);for(const event of events)expect(event).toEqual({type:'queue-trigger',webhookEventId:expect.any(String),replyToken:'fresh',source:{type:'group',groupId:'C1'}});
  expect(parseLineIngressEvents({events:[raw({type:'text',id:'m',text:'/help'},'U1')]})).toMatchObject([{type:'message',source:{userId:'U1'},message:{text:'/help'}}]);
+ expect(parseLineIngressEvents({events:[raw({type:'text',id:'m1',text:'/Search a-13117 '},'U1'),raw({type:'text',id:'m2',text:'/Seach a-13117'},'U1'),raw({type:'text',id:'m3',text:'/Book '},'U1'),raw({type:'text',id:'m4',text:'/Booking'},'U1')]})).toMatchObject([
+  {type:'message',source:{userId:'U1'},message:{text:'/Search a-13117 '}},
+  {type:'message',source:{userId:'U1'},message:{text:'/Seach a-13117'}},
+  {type:'message',source:{userId:'U1'},message:{text:'/Book '}},
+  {type:'queue-trigger',source:{groupId:'C1'}},
+ ]);
  expect(parseLineIngressEvents({events:[{type:'queue-trigger',webhookEventId:'forged',replyToken:'fresh',source:{type:'group',groupId:'C1'}}]})).toEqual([]);
 });
 

@@ -55,7 +55,7 @@ function extractPrices(text: string): { values: number[]; malformed: boolean; am
 }
 
 export function parseLineCommand(input: string): ParseResult {
-  const text = input.trim();
+  const text = input.toLowerCase().trim();
   if (/^\/report(?:\s|$)/.test(text)) {
     if (text === "/report") return { ok: true, command: { type: "report", page: 1 } };
     const match = /^\/report\s+(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\s+([1-9]\d*))?$/.exec(text);
@@ -104,8 +104,9 @@ export function parseLineCommand(input: string): ParseResult {
   }
   if (text === "/revert") return { ok: true, command: { type: "revert" } };
 
-  if (/^\/search(?:\s|$)/.test(text)) {
-    const body = text.slice(7).trim();
+  const searchMatch = /^\/(?:search|seach)(?:\s|$)/.exec(text);
+  if (searchMatch) {
+    const body = text.slice(searchMatch[0].length).trim();
     const shortcut = /^(?:a)?([1-9]\d*)$/i.exec(body);
     const ids = extractProductIds(shortcut ? `A-${shortcut[1]}` : body);
     if (ids.malformed) return { ok: false, code: "invalid_product_id" };
