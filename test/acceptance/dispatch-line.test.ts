@@ -9,7 +9,7 @@ import { createTestEnv, testEnv } from "../helpers/env";
 import type { Env } from "../../src/env";
 import type { LineIngressEvent, LinePostbackEvent, LineTextEvent } from "../../src/line/types";
 import type { OperationContext } from "../../src/settings/schema";
-import { delivery } from "../messenger/fixtures";
+import { delivery, record } from "../messenger/fixtures";
 const staff = "U" + "a".repeat(32);
 const db = testEnv().DB;
 const store = createDispatchStore(db);
@@ -63,11 +63,12 @@ function fixture() {
     deps.messenger.clock = {now:()=>new Date("2026-11-14T01:00:00Z")};
     return prepareMessengerReply(saved.params.event,deps.messenger);
   }
-  async function workflow(index = queued.length - 1) {
+  async function workflow(index = queued.length - 1, beforeStep?: (name: string) => void) {
     const saved = queued[index];
     if (!saved) throw new Error("missing_queue_event");
     const step = {
-      async do(_name: string, optionsOrCallback: unknown, callback?: () => Promise<unknown>) {
+      async do(name: string, optionsOrCallback: unknown, callback?: () => Promise<unknown>) {
+        beforeStep?.(name);
         return (callback ?? optionsOrCallback as () => Promise<unknown>)();
       },
     };
@@ -438,4 +439,137 @@ it("requires durable recovery before completing and never repeats an ambiguous L
   await f.route(first);
   expect(f.replies()).toHaveLength(1);
   expect(f.airtableCalls()).toHaveLength(0);
+});
+
+
+async function legacyCompletionFixture() {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-11-14T04:00:00Z"));
+  await db.prepare("UPDATE dispatch_meta SET active=0 WHERE id=1").run();
+  const f = fixture();
+  const row = record({ ...delivery, id: crypto.randomUUID(), recordId: crypto.randomUUID(), sourceGroupId: "CtestGroup" });
+  const write = vi.fn(async (fields: object) => {
+    Object.assign(row.fields, fields);
+    return Response.json(row);
+  });
+  const get = vi.fn(async () => Response.json(row));
+  const fallback = f.providers.getMockImplementation()!;
+  f.providers.mockImplementation(async (raw, init) => {
+    const url = new URL(String(raw));
+    if (url.pathname.endsWith(`/tblMess/${row.id}`))
+      return init?.method === "PATCH" ? write(JSON.parse(String(init.body)).fields) : get();
+    if (url.pathname.endsWith("/tblMess")) return Response.json({ records: [row] });
+    return fallback(raw, init);
+  });
+  async function book() {
+    await f.route(f.event("/book"));
+    await f.workflow();
+    const data = /messenger=complete&token=([-A-Za-z0-9]+)/.exec(JSON.stringify(f.replies().at(-1)))?.[0];
+    if (!data) throw new Error("missing_legacy_completion_button");
+    return data;
+  }
+  function tap(data: string, userId = staff): LinePostbackEvent {
+    const id = crypto.randomUUID();
+    return {
+      type: "postback", webhookEventId: id, replyToken: id,
+      source: { type: "group", groupId: "CtestGroup", userId }, postback: { data },
+    };
+  }
+  async function run(event: LinePostbackEvent, beforeStep?: (name: string) => void) {
+    expect((await f.route(event)).status).toBe(200);
+    const index = f.queued.findIndex(item => item.params.event.webhookEventId === event.webhookEventId);
+    expect(f.queued[index]?.params.directDispatchComplete).toBeUndefined();
+    return f.workflow(index, beforeStep);
+  }
+  return { ...f, book, tap, run, row, get, write };
+}
+
+it("sends one legacy /book card across competing claims, an in-flight write and later taps", async () => {
+  const f = await legacyCompletionFixture();
+  const button = await f.book();
+  const anotherButton = await f.book();
+  f.providers.mockClear();
+  const taps = Array.from({ length: 6 }, (_, i) => f.tap(i % 2 ? button : anotherButton));
+  const releaseReads = Promise.withResolvers<void>();
+  let initialReads = 0;
+  f.get.mockImplementation(async () => {
+    const result = Response.json(f.row);
+    if (++initialReads <= 5) {
+      if (initialReads === 5) releaseReads.resolve();
+      await releaseReads.promise;
+    }
+    return result;
+  });
+  const releaseWrite = Promise.withResolvers<void>();
+  const write = f.write.getMockImplementation()!;
+  f.write.mockImplementation(async fields => {
+    await releaseWrite.promise;
+    return write(fields);
+  });
+  const concurrent = taps.slice(0, 5).map(event => f.run(event));
+  try {
+    await Promise.race(concurrent);
+  } finally {
+    releaseWrite.resolve();
+    await Promise.all(concurrent);
+  }
+  await f.run(taps[5]!);
+  await f.run(taps[0]!);
+
+  expect(f.row.fields.Status).toBe("Done");
+  expect(f.write).toHaveBeenCalledTimes(1);
+  expect(f.replies().map(reply => reply.messages[0].altText ?? reply.messages[0].text)).toEqual([
+    expect.stringContaining("เสร็จสิ้น 1"),
+  ]);
+});
+
+it("reserves recovery for the original legacy /book event and accepts a fresh button after reopening", async () => {
+  const f = await legacyCompletionFixture();
+  const button = await f.book();
+  f.providers.mockClear();
+  const owner = f.tap(button);
+  await expect(f.run(owner, name => {
+    if (name === "record-command-completion") throw new Error("workflow interrupted");
+  })).rejects.toThrow("workflow interrupted");
+  expect(f.row.fields.Status).toBe("Done");
+  expect(f.replies()).toHaveLength(0);
+
+  await f.run(f.tap(button));
+  await f.run(owner);
+  await f.run(owner);
+  expect(f.replies().map(reply => reply.replyToken)).toEqual([owner.replyToken]);
+
+  f.row.fields.Status = "Pending";
+  await f.run(f.tap(button));
+  expect(f.replies().at(-1)?.messages[0].text).toContain("/mess-overview");
+  expect(f.write).toHaveBeenCalledTimes(1);
+
+  const reopened = await f.book();
+  const next = f.tap(reopened);
+  f.providers.mockClear();
+  await f.run(next);
+  await f.run(f.tap(reopened));
+  expect(f.write).toHaveBeenCalledTimes(2);
+  expect(f.replies().map(reply => reply.replyToken)).toEqual([next.replyToken]);
+});
+
+it("warns the legacy /book owner about an unconfirmed write and still rejects unauthorized taps", async () => {
+  const f = await legacyCompletionFixture();
+  const button = await f.book();
+  f.providers.mockClear();
+  const denied = f.tap(button, "U" + "b".repeat(32));
+  await f.run(denied);
+  expect(f.write).not.toHaveBeenCalled();
+
+  f.write.mockRejectedValueOnce(new Error("Airtable write response lost"));
+  const owner = f.tap(button);
+  await f.run(owner);
+  await f.run(f.tap(button));
+
+  expect(f.row.fields.Status).toBe("Pending");
+  expect(f.write).toHaveBeenCalledTimes(1);
+  expect(f.replies().map(reply => [reply.replyToken, reply.messages[0].text])).toEqual([
+    [denied.replyToken, expect.stringContaining("สิทธิ์")],
+    [owner.replyToken, expect.stringContaining("ยังยืนยัน")],
+  ]);
 });
