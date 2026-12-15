@@ -1,6 +1,7 @@
 import { matchesSaleValues } from "./airtable-inventory";
+import { possibleWriteFailure, prewriteFailure } from "../shared/errors";
 import { actorText, notFoundText, saleValuesText } from "./messages";
-import type { LineActor, PendingLineCommand } from "./types";
+import type { InventoryProduct, LineActor, PendingLineCommand } from "./types";
 import type { CommandReply, SoldoutDeps } from "./soldout";
 
 function confirmationReply(pending: PendingLineCommand): CommandReply {
@@ -57,7 +58,12 @@ export async function prepareRevert(
       kind: "text",
       text: "⚠️ รายการที่ย้อนกลับได้เปลี่ยนแล้ว กรุณาส่ง /revert อีกครั้ง",
     };
-  const product = await deps.inventory.findByProductId(action.productId);
+  let product: InventoryProduct | null;
+  try {
+    product = await deps.inventory.findByProductId(action.productId);
+  } catch (error) {
+    throw prewriteFailure(error);
+  }
   if (product === null) {
     return {
       kind: "text",
@@ -204,6 +210,6 @@ export async function resolveRevert(
   } catch (error) {
     // Claiming persists the complete revert intent. Even a read failure on this
     // attempt may follow an uncertain write on an earlier attempt; keep ownership.
-    throw error;
+    throw possibleWriteFailure(error);
   }
 }

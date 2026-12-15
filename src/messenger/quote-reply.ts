@@ -1,11 +1,14 @@
 import { createLineReplyRepository } from "../db/line-reply-repository";
 import type { Env } from "../env";
 import { LineReplyError } from "../line/client";
+import { commandFailureReply, commandProcessingFailureText } from "../line/messages";
+import { createLineCommandFetch } from "../line/provider-fetch";
 import { renderCommandReply } from "../line/reply-renderer";
 import { retryReplyPersistence } from "../line/reply-delivery";
 import type { LineIngressEvent } from "../line/types";
 import { createWebhookDeps } from "../routes/line";
 import { loadSettingsSnapshot } from "../settings/runtime";
+import { prewriteFailure } from "../shared/errors";
 import type { CommandReply } from "../line/soldout";
 import type { OperationContext } from "../settings/schema";
 import {
@@ -33,15 +36,15 @@ export async function replyMessengerQuote(
   if (event.type !== "postback" || !isDirectMessengerQuote(event))
     throw new Error("invalid_direct_quote");
   const owner = `direct-quote:${event.webhookEventId}`;
-  const deps = await createWebhookDeps(env, owner, context);
-  const repo = createLineReplyRepository(env.DB, deps.clock);
+  const clock = { now: () => new Date() };
+  const repo = createLineReplyRepository(env.DB, clock);
   const fresh = (at: string) =>
     Number.isFinite(Date.parse(at)) &&
-    deps.clock.now().getTime() - Date.parse(at) <= 45_000;
+    clock.now().getTime() - Date.parse(at) <= 45_000;
   if (!event.replyToken.trim() || !fresh(receivedAt)) return;
   const failureReply: CommandReply = {
     kind: "text",
-    text: "⚠️ ประมวลผลคำสั่งไม่สำเร็จ กรุณาตรวจสอบข้อมูลก่อนส่งคำสั่งซ้ำ",
+    text: commandProcessingFailureText,
   };
   // Persist first receipt before any provider read. A terminated preparation can
   // then be adopted on redelivery without refreshing the reply-token lifetime.
@@ -50,15 +53,24 @@ export async function replyMessengerQuote(
     groupId: event.source.groupId,
     workflowId: owner,
     receivedAt,
-    messages: renderCommandReply(failureReply, deps.publicBaseUrl),
+    messages: renderCommandReply(failureReply, context.settings.config.publicBaseUrl),
   };
   const originalReceipt = (await repo.prepareStandaloneReply(input))?.receivedAt;
   if (!originalReceipt || !fresh(originalReceipt)) return;
+  const providerFetch = createLineCommandFetch({
+    receivedAt: originalReceipt,
+    requestId: owner,
+    commandType: "messenger-quote",
+  });
+  const deps = await createWebhookDeps(env, owner, context, providerFetch);
   let reply: CommandReply;
   try {
     reply = await prepareMessengerReply(event, deps.messenger);
-  } catch {
-    reply = failureReply;
+  } catch (error) {
+    reply = commandFailureReply(prewriteFailure(error), {
+      requestId: owner,
+      commandType: "messenger-quote",
+    });
   }
   const messages = renderCommandReply(reply, deps.publicBaseUrl);
   // The delivery may have been read under a now-revoked connection or group.

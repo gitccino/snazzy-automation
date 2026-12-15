@@ -1,6 +1,7 @@
 import { createLineReplyRepository } from "../db/line-reply-repository";
 import type { Env } from "../env";
 import { createLineClient, LineReplyError } from "../line/client";
+import { createLineCommandFetch } from "../line/provider-fetch";
 import { retryReplyPersistence } from "../line/reply-delivery";
 import { renderCommandReply } from "../line/reply-renderer";
 import type { CommandReply } from "../line/soldout";
@@ -53,11 +54,18 @@ export async function replyDispatchComplete(
   }
 
   const signal = AbortSignal.timeout(Math.max(1, deadline - Date.now()));
-  const fetcher: typeof fetch = (input, init) => fetchForLineCommand(input, {
-    ...init,
-    signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
-  });
   const identity = replyIdentity(event, receivedAt);
+  const fetcher: typeof fetch = path === "workflow"
+    ? createLineCommandFetch({
+        receivedAt,
+        requestId: identity.workflowId,
+        commandType: "dispatch-complete",
+        signal,
+      })
+    : (input, init) => fetchForLineCommand(input, {
+        ...init,
+        signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
+      });
   const deps = await createWebhookDeps(env, identity.workflowId, context, fetcher);
   const messenger = deps.messenger;
   if (!messenger?.dispatch || signal.aborted) return;
@@ -66,12 +74,13 @@ export async function replyDispatchComplete(
     ? await prepareMessengerReply(event, messenger)
     : accessChanged;
   const current = await messenger.currentPolicy();
-  if (!current.allowedGroupIds.includes(event.source.groupId) || Date.now() >= deadline) return;
+  if (!current.allowedGroupIds.includes(event.source.groupId) || signal.aborted || Date.now() >= deadline) return;
   const response = current.completionUserIds.includes(event.source.userId) &&
     sameConnection(messenger.connection, current.connection) ? reply : accessChanged;
 
   const repo = createLineReplyRepository(env.DB, deps.clock);
   const messages = renderCommandReply(response, deps.publicBaseUrl);
+  if (signal.aborted || Date.now() >= deadline) return;
   if (messages.length === 0) {
     await repo.abandonPrepared(event.webhookEventId);
     return;

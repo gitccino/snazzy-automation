@@ -7,7 +7,8 @@ import { createLineReplyRepository } from '../db/line-reply-repository';
 import { deliverEventReply } from './reply-delivery';
 import { renderCommandReply } from './reply-renderer';
 import { loadSettingsSnapshot } from '../settings/runtime';
-import { isMessengerEvent, messengerAccessAllowed } from "../messenger/line";
+import { isMessengerEvent, messengerAccessAllowed, parseMessengerAction } from "../messenger/line";
+import { messengerCommandName } from "../messenger/parser";
 import { captureOperationContext } from "../settings/runtime";
 import { readPendingContext } from "../db/execution-context-repository";
 import type { OperationContext } from "../settings/schema";
@@ -17,14 +18,33 @@ import {
   type WorkflowStep,
 } from "cloudflare:workers";
 import type { Env } from "../env";
-import { createWebhookDeps, fetchForLineCommand } from "../routes/line";
+import { createWebhookDeps } from "../routes/line";
 import { isRetryable } from "../shared/errors";
-import { createLineClient } from "./client";
 import type { CommandReply } from "./soldout";
 import type { LineIngressEvent } from "./types";
-import { commandProcessingFailureText } from "./messages";
+import { commandFailureReply } from "./messages";
+import { createLineCommandFetch } from "./provider-fetch";
 import { prepareLineReply } from "./webhook";
 import { parseLineCommand } from "./parser";
+
+function commandLabel(event: LineIngressEvent): string {
+  if (event.type === "queue-trigger") return "queue-trigger";
+  if (event.type === "postback") {
+    if (isMessengerEvent(event)) {
+      const action = parseMessengerAction(event.postback.data);
+      return action ? `messenger-${action.kind}` : "messenger-postback";
+    }
+    const action = new URLSearchParams(event.postback.data).get("action");
+    return action === "soldout" || action === "revert" || action === "inventory-status"
+      ? `postback-${action}`
+      : "postback";
+  }
+  if (isMessengerEvent(event)) {
+    return messengerCommandName(event.message.text) ?? (event.messenger?.ok ? event.messenger.command.type : "messenger");
+  }
+  const parsed = parseLineCommand(event.message.text);
+  return parsed.ok ? parsed.command.type : parsed.code;
+}
 
 const attemptOptions = {
   retries: { limit: 0, delay: "1 second" },
@@ -200,12 +220,17 @@ export class LineCommandWorkflow extends WorkflowEntrypoint<Env, LineCommandWork
       const status = await step.do('reply-once',attemptOptions,()=>deliverEventReply({eventId:event.webhookEventId,groupId:event.source.groupId,workflowId:input.instanceId,receivedAt,replyToken:event.replyToken,commandReply:queued ? null : savedReply,drainQueue:true,publicBaseUrl:deps.publicBaseUrl},{repo:createLineReplyRepository(this.env.DB,deps.clock),line:deps.line,clock:deps.clock,isGroupAllowed:allowed,feedback:createWorkflowFeedbackRepository(this.env.DB)}));
       return {status};
     }
-    const deps=await createWebhookDeps(this.env,input.instanceId,context);
-    deps.retryTransientErrors=true;
+    const commandType = commandLabel(event);
+    const providerFetch = createLineCommandFetch({
+      receivedAt,
+      requestId: input.instanceId,
+      commandType,
+    });
+    const deps=await createWebhookDeps(this.env,input.instanceId,context,providerFetch);
     let reply=await step.do('prepare-reply',attemptOptions,async():Promise<CommandReply|null>=>{
       if(event.type==='queue-trigger')return null;
       try { return await prepareLineReply(event,deps); }
-      catch { return {kind:'text',text:commandProcessingFailureText}; }
+      catch (error) { return commandFailureReply(error, { requestId: input.instanceId, commandType }); }
     });
     if(event.type!=='queue-trigger' && isMessengerEvent(event) && deps.messenger && !await messengerAccessAllowed(event,deps.messenger))
       reply={kind:'text',text:'⚠️ สิทธิ์หรือการตั้งค่าเปลี่ยนแล้ว กรุณาขอรายการใหม่'};

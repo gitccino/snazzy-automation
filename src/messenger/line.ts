@@ -1,5 +1,6 @@
 import type { SupportedLineEvent } from "../line/types";
 import type { CommandReply } from "../line/soldout";
+import { prewriteFailure } from "../shared/errors";
 import { messengerOverviewCard } from "./card";
 import { bangkokDay, messengerCommandName, sanitizeMessengerEvent } from "./parser";
 import {
@@ -9,6 +10,14 @@ import {
   sameConnection,
 } from "./service";
 import type { MessengerAction, MessengerDeps, MessengerResult } from "./types";
+
+async function runPrewrite<T>(operation: () => Promise<T>): Promise<T> {
+  try {
+    return await operation();
+  } catch (error) {
+    throw prewriteFailure(error);
+  }
+}
 
 export function isMessengerEvent(event: SupportedLineEvent): boolean {
   return event.type === "message"
@@ -62,11 +71,13 @@ export async function prepareMessengerReply(
   if (event.type === "postback") {
     const action = parseMessengerAction(event.postback.data);
     if (!action) return { kind: "text", text: "⚠️ ปุ่มแมสเซนเจอร์ไม่ถูกต้อง" };
-    result = await handleMessengerAction(
-      action,
-      { groupId: event.source.groupId, userId: event.source.userId, eventId: event.webhookEventId },
-      deps,
-    );
+    const run = () =>
+      handleMessengerAction(
+        action,
+        { groupId: event.source.groupId, userId: event.source.userId, eventId: event.webhookEventId },
+        deps,
+      );
+    result = action.kind === "quote" ? await runPrewrite(run) : await run();
   } else {
     const safe = sanitizeMessengerEvent(event);
     if (safe.type !== "message") throw new Error("Invalid messenger event");
@@ -79,26 +90,37 @@ export async function prepareMessengerReply(
       return { kind: "text", text: "⚠️ ไม่สามารถบันทึกแมสได้" };
     }
     const c = parsed.command;
-    result =
-      c.type === "mess-overview"
-        ? await getOverview(
+    switch (c.type) {
+      case "mess-overview":
+        result = await runPrewrite(() =>
+          getOverview(
             bangkokDay(deps.clock.now().getTime()),
             c.page,
             event.source.groupId,
             deps,
-          )
-        : await registerDelivery(
-            c,
-            {
-              eventId: event.webhookEventId,
-              messageId: event.message.id,
-              timestamp: event.timestamp!,
-              quoteToken: event.message.quoteToken ?? null,
-              groupId: event.source.groupId,
-              userId: event.source.userId,
-            },
-            deps,
-          );
+          ),
+        );
+        break;
+      case "mess-register":
+      case "delivery-register":
+        result = await registerDelivery(
+          c,
+          {
+            eventId: event.webhookEventId,
+            messageId: event.message.id,
+            timestamp: event.timestamp!,
+            quoteToken: event.message.quoteToken ?? null,
+            groupId: event.source.groupId,
+            userId: event.source.userId,
+          },
+          deps,
+        );
+        break;
+      default: {
+        const exhaustive: never = c;
+        throw new Error(`Unexpected messenger command: ${String(exhaustive)}`);
+      }
+    }
   }
   if (result.kind === "quote")
     return {

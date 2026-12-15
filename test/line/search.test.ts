@@ -203,11 +203,19 @@ it("preserves sanitized report diagnostics while delivering a friendly warning",
   } finally { errorLog.mockRestore(); }
 });
 
-it("lets durable processing retry temporary report failures instead of returning a final warning", async () => {
+it("returns a friendly fetch warning when report retrieval still fails after transport retries", async () => {
   const d = deps();
-  const error = new OperationalError("airtable_inventory_report_failed", "Unavailable", true);
-  vi.mocked(d.inventory.listSalesForDay).mockRejectedValue(error);
-  await expect(handleReadOnlyCommand({ type: "report", page: 1 }, { ...d, retryTransientErrors: true })).rejects.toBe(error);
+  const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    vi.mocked(d.inventory.listSalesForDay).mockRejectedValue(
+      new OperationalError("airtable_inventory_report_failed", "Unavailable", true),
+    );
+    const reply = await handleReadOnlyCommand({ type: "report", page: 1 }, d);
+    expect(reply).toContain("⚠️ ดึงข้อมูลยอดขายไม่สำเร็จ");
+    expect(errorLog).toHaveBeenCalledOnce();
+  } finally {
+    errorLog.mockRestore();
+  }
 });
 
 it('enriches search with two album names and uncertainty without iCloud actions', async () => {

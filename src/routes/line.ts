@@ -26,7 +26,8 @@ import { createLineReplyRepository } from "../db/line-reply-repository";
 import type { Env } from "../env";
 import { createInventoryClient } from "../line/airtable-inventory";
 import { createLineClient } from "../line/client";
-import { commandProcessingFailureText } from "../line/messages";
+import { commandFailureReply } from "../line/messages";
+import { createLineCommandFetch, createOneShotProviderFetch } from "../line/provider-fetch";
 import { deliverEventReply } from "../line/reply-delivery";
 import type { DocsTriggerResult, UploadTriggerResult } from "../line/search";
 import { parseLineCommand } from "../line/parser";
@@ -320,11 +321,15 @@ async function replyToSearch(
   if (await hasProcessedLineEvent(env.DB, event.webhookEventId)) return;
 
   const workflowId = `direct-search:${event.webhookEventId}`;
-  const deps = await createWebhookDeps(env, workflowId, context);
-  const commandReply = await prepareLineReply(event, deps).catch(error => {
-    console.error("LINE search preparation failed", { eventId: event.webhookEventId, error });
-    return { kind: "text", text: commandProcessingFailureText } as const;
+  const providerFetch = createLineCommandFetch({
+    receivedAt,
+    requestId: workflowId,
+    commandType: "search",
   });
+  const deps = await createWebhookDeps(env, workflowId, context, providerFetch);
+  const commandReply = await prepareLineReply(event, deps).catch(error =>
+    commandFailureReply(error, { requestId: workflowId, commandType: "search" }),
+  );
 
   // Workflow owns queued notices. A direct search only fences its own reply.
   await deliverEventReply({
@@ -345,21 +350,7 @@ async function replyToSearch(
   });
 }
 
-export const fetchForLineCommand: typeof fetch = async (input, init) => {
-  try {
-    const timeout = AbortSignal.timeout(15_000);
-    return await fetch(input, {
-      ...init,
-      signal: init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout,
-    });
-  } catch {
-    throw new OperationalError(
-      "line_command_network_failed",
-      "Provider network request failed",
-      true,
-    );
-  }
-};
+export const fetchForLineCommand: typeof fetch = createOneShotProviderFetch();
 
 export async function createWebhookDeps(
   env: Env,
@@ -404,7 +395,7 @@ export async function createWebhookDeps(
           tableId: selected.airtableProductsTableId,
           fieldMap:selected.airtableProductFieldMap,
           token: env.AIRTABLE_TOKEN,
-          fetch: productFieldFetch(fetchForLineCommand,selected),
+          fetch: productFieldFetch(providerFetch, selected),
           now: clock.now,
         });
       },

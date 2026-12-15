@@ -1,4 +1,4 @@
-import { OperationalError } from "../shared/errors";
+import { OperationalError, possibleWriteFailure, prewriteFailure } from "../shared/errors";
 import { inventoryStatusCommands, type InventoryStatusCommand } from "./inventory-status-rules";
 import { actorText, notFoundText } from "./messages";
 import type { CommandReply, SoldoutDeps } from "./soldout";
@@ -46,14 +46,24 @@ export async function prepareInventoryStatus(
   const existing = await deps.repo.findPendingBySourceEvent(sourceEventId);
   if (existing) {
     if (existing.status !== "pending") return expired();
-    const product = await deps.inventory.findByProductId(existing.productId);
+    let product: InventoryProduct | null;
+    try {
+      product = await deps.inventory.findByProductId(existing.productId);
+    } catch (error) {
+      throw prewriteFailure(error);
+    }
     return confirmation(existing, input.command, product);
   }
 
   const recovery = await deps.mutation.recover(input.productId, requester.groupId);
   if (recovery.status === "busy") return busy();
 
-  const product = await deps.inventory.findByProductId(input.productId);
+  let product: InventoryProduct | null;
+  try {
+    product = await deps.inventory.findByProductId(input.productId);
+  } catch (error) {
+    throw prewriteFailure(error);
+  }
   if (!product) return { kind: "text", text: notFoundText(input.productId) };
   const commandStatus = inventoryStatusCommands[input.command];
   if (product.inventoryStatus !== "In" && product.inventoryStatus !== commandStatus) {
@@ -108,9 +118,11 @@ export async function resolveInventoryStatus(
     return { kind: "text", text: `ยกเลิกการเปลี่ยนสถานะ ${pending.productId} แล้ว` };
   }
 
+  let writeAttemptedOrPossible = false;
   try {
     const product = await deps.inventory.findByProductId(pending.productId);
     if (await deps.mutation.hasPossibleWrite(token)) {
+      writeAttemptedOrPossible = true;
       if (!product || product.inventoryStatus !== pending.after.inventoryStatus) {
         throw new OperationalError("line_inventory_status_unconfirmed", "Airtable status update could not be confirmed", true);
       }
@@ -121,6 +133,7 @@ export async function resolveInventoryStatus(
           ? `⚠️ สถานะ ${pending.productId} เปลี่ยนแล้ว กรุณาส่งคำสั่งใหม่`
           : notFoundText(pending.productId) };
       }
+      writeAttemptedOrPossible = true;
       try {
         await deps.mutation.write(pending, product.recordId, resolver, correlationId);
       } catch (error) {
@@ -138,7 +151,15 @@ export async function resolveInventoryStatus(
     await deps.mutation.committed(pending.productId);
     return { ...success(pending), recoveryWarning: recovery.warning };
   } catch (error) {
-    await deps.repo.resetPending(token, applyEventId);
-    throw error;
+    if (writeAttemptedOrPossible) {
+      await deps.repo.resetPending(token, applyEventId);
+      throw possibleWriteFailure(error);
+    }
+    try {
+      await deps.repo.resetPending(token, applyEventId);
+    } catch {
+      throw error;
+    }
+    throw prewriteFailure(error);
   }
 }

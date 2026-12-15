@@ -39,7 +39,6 @@ export type DocsTriggerResult =
 
 export interface ReadOnlyDeps {
   publicBaseUrl: string;
-  retryTransientErrors?: boolean;
   lookupAlbum?(product: InventoryProduct): Promise<AlbumLookup>;
   inventory: Pick<InventoryClient, "findByProductId" | "listSalesForDay">;
   clock: Clock;
@@ -282,7 +281,7 @@ export async function handleReadOnlyCommand(
       const products = await deps.inventory.listSalesForDay(date);
       return dailySalesReportCard(products, date, command.page, date === today, deps.publicBaseUrl);
     } catch (error) {
-      if (!(error instanceof OperationalError) || (deps.retryTransientErrors && error.retryable)) throw error;
+      if (!(error instanceof OperationalError)) throw error;
       createLogger({ component: "line_report" }).error("Daily sales report failed", { code: error.code, detail: error.message, retryable: error.retryable, reportDate: date });
       if (["airtable_inventory_report_invalid_record", "sales_report_invalid_total"].includes(error.code)) {
         return reportDataWarning;
@@ -304,9 +303,6 @@ export async function handleReadOnlyCommand(
   }
   if (command.type === "upload") {
     const result = await deps.triggerUpload(trustedEventId);
-    if (deps.retryTransientErrors && (result.status === "workflow_start_failed" || result.status === "import_trigger_failed")) {
-      throw new OperationalError(result.status, "Import trigger failed", true);
-    }
     return uploadResultReply(result, deps.publicBaseUrl);
   }
   try {

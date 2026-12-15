@@ -16,8 +16,8 @@ export interface LineButton {
 }
 
 export class LineReplyError extends OperationalError {
-  constructor(public classification: 'definite_rejection' | 'unknown_outcome', public status: number | null, public disposition: RejectionDisposition = 'blocked_payload', public requestId: string | null = null) {
-    super('line_reply_failed', `LINE reply ${classification} (status ${status ?? 'unknown'})`, false);
+  constructor(public classification: 'definite_rejection' | 'unknown_outcome', public status: number | null, public disposition: RejectionDisposition = 'blocked_payload', public requestId: string | null = null, options?: ErrorOptions) {
+    super('line_reply_failed', `LINE reply ${classification} (status ${status ?? 'unknown'})`, false, options);
   }
 }
 export function validateReplyMessages(messages: LineReplyMessage[]): void {
@@ -75,7 +75,7 @@ export function createLineClient(config: {
     let response: Response;
     try {
       response = await config.fetch('https://api.line.me/v2/bot/message/reply', { method:'POST', headers, body:JSON.stringify({replyToken,messages}) });
-    } catch { throw new LineReplyError('unknown_outcome', null); }
+    } catch (error) { throw new LineReplyError('unknown_outcome', null, 'blocked_payload', null, { cause: error }); }
     const requestId = response.headers.get('x-line-request-id');
     if (response.ok) return {requestId};
     if (response.status >= 500) throw new LineReplyError('unknown_outcome',response.status,'blocked_payload',requestId);
