@@ -83,8 +83,9 @@ export function createMessengerAirtable(config: {
     suffix: string,
     init?: RequestInit,
   ): Promise<unknown> {
+    let response: Response;
     try {
-      const response = await config.fetch(
+      response = await config.fetch(
         `${base}/${encodeURIComponent(tableId)}${suffix}`,
         {
           ...init,
@@ -94,14 +95,30 @@ export function createMessengerAirtable(config: {
           },
         },
       );
-      if (response.status === 404 && !init) return null;
-      if (!response.ok) throw new Error();
-      return await response.json();
-    } catch {
+    } catch (error) {
       throw new OperationalError(
         "messenger_airtable_failed",
         "Airtable messenger request failed",
-        true,
+        error instanceof OperationalError ? error.retryable : true,
+        { cause: error },
+      );
+    }
+    if (response.status === 404 && !init) return null;
+    if (!response.ok) {
+      throw new OperationalError(
+        "messenger_airtable_failed",
+        `Airtable messenger request failed with status ${response.status}`,
+        response.status === 429 || response.status >= 500,
+      );
+    }
+    try {
+      return await response.json();
+    } catch (error) {
+      throw new OperationalError(
+        "messenger_airtable_failed",
+        "Airtable messenger request failed: invalid JSON response",
+        false,
+        { cause: error },
       );
     }
   }

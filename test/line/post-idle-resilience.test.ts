@@ -412,7 +412,7 @@ it("never retries Airtable PATCH on /soldout approval timeout and keeps conserva
         airtablePatches += 1;
         throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
       }
-      return Response.json({ records: [productRecord()] });
+      return Response.json({ records: [productRecord({ "Product ID": "A-13180" })] });
     }
     if (url.hostname === "api.line.me" && url.pathname === "/v2/bot/message/reply") {
       const payload = JSON.parse(String(init?.body));
@@ -431,7 +431,7 @@ it("never retries Airtable PATCH on /soldout approval timeout and keeps conserva
       webhookEventId: crypto.randomUUID(),
       replyToken: "reply-soldout-confirm-setup",
       source: { type: "group", groupId: "CtestGroup", userId: "U1" },
-      message: { type: "text", id: "msg-setup", text: "/soldout a-13179 11,000 บาท" },
+      message: { type: "text", id: "msg-setup", text: "/soldout a-13180 11,000 บาท" },
     });
     await runWorkflowBatch(env, batches);
     expect(approveData).toContain("action=soldout&decision=approve&token=");

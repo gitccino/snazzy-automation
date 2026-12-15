@@ -1,4 +1,11 @@
 import type { ValidationResult } from "../publication/validator";
+import {
+  CommandPreparationFailure,
+  OperationalError,
+  findProviderFailure,
+  isPossibleWriteFailure,
+} from "../shared/errors";
+import { createLogger } from "../shared/logger";
 import type { InventoryProduct, ParseErrorCode, SaleValues } from "./types";
 import { formatValidationErrorSummary } from "../publication/validator";
 
@@ -134,3 +141,43 @@ export const soldoutMessages = {
 
 export const commandProcessingFailureText =
   "⚠️ ประมวลผลคำสั่งไม่สำเร็จ กรุณาตรวจสอบข้อมูลก่อนส่งคำสั่งซ้ำ";
+
+export const commandTransientReadFailureText =
+  "⚠️ ประมวลผลคำสั่งไม่สำเร็จชั่วคราว ยังไม่มีการแก้ไขข้อมูล กรุณาส่งคำสั่งใหม่อีกครั้ง";
+
+const commandFailureLogger = createLogger({ component: "line_command" });
+
+export function commandFailureReply(
+  error: unknown,
+  diagnostics: { readonly requestId: string; readonly commandType: string },
+): { kind: "text"; text: string } {
+  const guidance = error instanceof CommandPreparationFailure
+    ? error.guidance
+    : isPossibleWriteFailure(error)
+      ? "check_write"
+      : "unclassified";
+  const provider = findProviderFailure(error);
+  const rootError = error instanceof CommandPreparationFailure ? error.cause : error;
+  const errorCode = rootError instanceof OperationalError ? rootError.code : "unexpected_error";
+
+  commandFailureLogger.error("LINE command preparation failed", {
+    requestId: diagnostics.requestId,
+    commandType: diagnostics.commandType,
+    guidance,
+    errorCode,
+    host: provider?.facts.host ?? null,
+    method: provider?.facts.method ?? null,
+    effect: provider?.facts.effect ?? null,
+    causeKind: provider?.facts.cause.kind ?? null,
+    status: provider?.facts.cause.kind === "http" ? provider.facts.cause.status : null,
+    quotaExhausted: provider?.facts.cause.kind === "http" ? provider.facts.cause.quotaExhausted : false,
+    attempts: provider?.facts.attempts ?? null,
+    elapsedMs: provider?.facts.elapsedMs ?? null,
+    priorWriteInRun: provider?.facts.priorWriteInRun ?? false,
+  });
+
+  return {
+    kind: "text",
+    text: guidance === "repeat_read" ? commandTransientReadFailureText : commandProcessingFailureText,
+  };
+}

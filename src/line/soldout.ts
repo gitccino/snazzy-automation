@@ -1,6 +1,7 @@
 import type { OperationContext } from "../settings/schema";
 import type { MutationCoordinator } from "./mutation-recovery";
 import type { LineRepository } from "../db/line-repository";
+import { possibleWriteFailure, prewriteFailure } from "../shared/errors";
 import type { IdGenerator } from "../shared/ids";
 import type { Clock } from "../shared/time";
 import { matchesSaleValues, type InventoryClient } from "./airtable-inventory";
@@ -88,7 +89,12 @@ export async function prepareSoldout(
     if (["failed", "rejected", "expired"].includes(existing.status))
       return { kind: "text", text: soldoutMessages.expired };
     if (confirmationEnabled) {
-      const product = await deps.inventory.findByProductId(existing.productId);
+      let product: InventoryProduct | null;
+      try {
+        product = await deps.inventory.findByProductId(existing.productId);
+      } catch (error) {
+        throw prewriteFailure(error);
+      }
       return confirmationReply(existing, product?.imageUrl);
     }
     return resolveSoldout(
@@ -110,7 +116,12 @@ export async function prepareSoldout(
       kind: "text",
       text: `⚠️ มีงานปรับปรุงสินค้า ${input.productId} กำลังทำงานอยู่ กรุณาลองอีกครั้งภายหลัง`,
     };
-  const product = await deps.inventory.findByProductId(input.productId);
+  let product: InventoryProduct | null;
+  try {
+    product = await deps.inventory.findByProductId(input.productId);
+  } catch (error) {
+    throw prewriteFailure(error);
+  }
   if (product === null) {
     return { kind: "text", text: notFoundText(input.productId) };
   }
@@ -273,9 +284,14 @@ export async function resolveSoldout(
       recoveryWarning: recovery.warning,
     };
   } catch (error) {
-    if (!mutationIntentPersisted) {
-      await deps.repo.resetPending(token, applyEventId);
+    if (mutationIntentPersisted) {
+      throw possibleWriteFailure(error);
     }
-    throw error;
+    try {
+      await deps.repo.resetPending(token, applyEventId);
+    } catch {
+      throw error;
+    }
+    throw prewriteFailure(error);
   }
 }

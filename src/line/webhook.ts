@@ -4,6 +4,7 @@ import type { MessengerDeps } from "../messenger/types";
 import type { AuditLog } from "../db/audit";
 import type { LineRepository } from "../db/line-repository";
 import type { IdGenerator } from "../shared/ids";
+import { prewriteFailure } from "../shared/errors";
 import type { Clock } from "../shared/time";
 import type { InventoryClient } from "./airtable-inventory";
 import type { LineClient } from "./client";
@@ -18,7 +19,39 @@ import {
   type CommandReply,
   type SoldoutDeps,
 } from "./soldout";
-import type { LineActor, SupportedLineEvent } from "./types";
+import type { LineActor, ParsedCommand, SupportedLineEvent } from "./types";
+
+function isPureReadCommand(command: ParsedCommand): boolean {
+  switch (command.type) {
+    case "search":
+    case "report":
+    case "help":
+    case "testupload":
+    case "testsearch":
+    case "testsoldout":
+    case "testdocs":
+    case "testreport":
+      return true;
+    case "upload":
+    case "docs":
+    case "soldout":
+    case "revert":
+    case "inventory-status":
+      return false;
+    default: {
+      const exhaustive: never = command;
+      return exhaustive;
+    }
+  }
+}
+
+async function runPrewrite<T>(operation: () => Promise<T>): Promise<T> {
+  try {
+    return await operation();
+  } catch (error) {
+    throw prewriteFailure(error);
+  }
+}
 
 export interface WebhookDeps extends ReadOnlyDeps, SoldoutDeps {
   messenger?: MessengerDeps;
@@ -96,13 +129,16 @@ export async function prepareLineReply(
         ? null
         : { kind: "text", text: parseErrorText(parsed.code) };
     if (parsed.command.type === "inventory-status") {
-      return prepareInventoryStatus(parsed.command, await actorFor(event, deps.line), event.webhookEventId, deps);
+      const actor = await runPrewrite(() => actorFor(event, deps.line));
+      return prepareInventoryStatus(parsed.command, actor, event.webhookEventId, deps);
     }
     if (parsed.command.type !== "soldout" && parsed.command.type !== "revert") {
-      const reply = await handleReadOnlyCommand(parsed.command, deps, event.webhookEventId);
+      const command = parsed.command;
+      const run = () => handleReadOnlyCommand(command, deps, event.webhookEventId);
+      const reply = isPureReadCommand(command) ? await runPrewrite(run) : await run();
       return typeof reply === "string" ? { kind: "text", text: reply } : reply;
     }
-    const actor = await actorFor(event, deps.line);
+    const actor = await runPrewrite(() => actorFor(event, deps.line));
     return parsed.command.type === "soldout"
       ? prepareSoldout(
           parsed.command,

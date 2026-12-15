@@ -119,7 +119,14 @@ export function createInventoryClient(config: {
         if (offset) url.searchParams.set("offset", offset);
         let response: Response;
         try { response = await config.fetch(url.toString(), { headers }); }
-        catch { throw new OperationalError("airtable_inventory_report_failed", "Airtable daily sales request failed", true); }
+        catch (error) {
+          throw new OperationalError(
+            "airtable_inventory_report_failed",
+            "Airtable daily sales request failed",
+            error instanceof OperationalError ? error.retryable : true,
+            { cause: error },
+          );
+        }
         await requireOk(response, "report");
         const body = await parseList(response);
         for (const record of body.records) {
