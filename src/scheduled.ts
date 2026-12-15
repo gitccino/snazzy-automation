@@ -2,6 +2,10 @@ import type { Env } from "./env";
 import type { LineClient } from "./line/client";
 import { getMonthlyUsage, getUsageTotal } from "./db/usage-repository";
 import { loadSettingsSnapshot } from "./settings/runtime";
+import {
+  DAILY_LINE_ERROR_REPORT_CRON,
+  runDailyLineErrorReport,
+} from "./monitoring/line-error-report";
 import { buildCostReport, type CostReport } from "./monitoring/usage-report";
 import { todayBangkokDate, type Clock } from "./shared/time";
 
@@ -24,9 +28,13 @@ export async function runBudgetAlarmCheck(
   };
 }
 export async function handleScheduled(
-  _env: Env,
-  _cron: string,
-  _clock: Clock = { now: () => new Date() },
+  env: Env & { __lineClientOverride?: LineClient },
+  cron: string,
+  clock: Clock = { now: () => new Date() },
 ): Promise<void> {
+  if (cron === DAILY_LINE_ERROR_REPORT_CRON) {
+    await runDailyLineErrorReport(env, { clock });
+    return;
+  }
   // Cron delivery can continue briefly after trigger removal; manual-only releases ignore it.
 }

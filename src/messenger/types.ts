@@ -99,6 +99,7 @@ export interface MessengerDeps {
   connection: DeliveryConnection;
   airtable: ReturnType<typeof import("./airtable").createMessengerAirtable>;
   repo: ReturnType<typeof import("./repository").createMessengerRepository>;
+  errorRepo?: import("../db/line-command-error-repository").LineCommandErrorRepository;
   clock: import("../shared/time").Clock;
   ids: import("../shared/ids").IdGenerator;
   groupName?(groupId: string): Promise<string>;

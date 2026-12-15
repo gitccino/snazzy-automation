@@ -1,6 +1,7 @@
 import { createLineReplyRepository } from "../db/line-reply-repository";
 import type { Env } from "../env";
 import { LineReplyError } from "../line/client";
+import { recordLineRuntimeError } from "../line/command-error";
 import { renderCommandReply } from "../line/reply-renderer";
 import { retryReplyPersistence } from "../line/reply-delivery";
 import type { LineIngressEvent } from "../line/types";
@@ -57,7 +58,8 @@ export async function replyMessengerQuote(
   let reply: CommandReply;
   try {
     reply = await prepareMessengerReply(event, deps.messenger);
-  } catch {
+  } catch (error) {
+    await recordLineRuntimeError(deps.errorRepo, event, error, deps.clock);
     reply = failureReply;
   }
   const messages = renderCommandReply(reply, deps.publicBaseUrl);

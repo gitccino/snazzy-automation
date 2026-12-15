@@ -1,5 +1,6 @@
 import type { SupportedLineEvent } from "../line/types";
 import type { CommandReply } from "../line/soldout";
+import { classifyBusinessReplyError, recordLineEventError } from "../line/command-error";
 import { messengerOverviewCard } from "./card";
 import { bangkokDay, messengerCommandName, sanitizeMessengerEvent } from "./parser";
 import {
@@ -61,7 +62,20 @@ export async function prepareMessengerReply(
   let result: MessengerResult;
   if (event.type === "postback") {
     const action = parseMessengerAction(event.postback.data);
-    if (!action) return { kind: "text", text: "⚠️ ปุ่มแมสเซนเจอร์ไม่ถูกต้อง" };
+    if (!action) {
+      const text = "⚠️ ปุ่มแมสเซนเจอร์ไม่ถูกต้อง";
+      await recordLineEventError(
+        deps.errorRepo,
+        event,
+        {
+          errorScope: "user_input",
+          errorCategory: "invalid_messenger_postback",
+          errorMessage: text,
+        },
+        deps.clock,
+      );
+      return { kind: "text", text };
+    }
     result = await handleMessengerAction(
       action,
       { groupId: event.source.groupId, userId: event.source.userId },
@@ -72,11 +86,23 @@ export async function prepareMessengerReply(
     if (safe.type !== "message") throw new Error("Invalid messenger event");
     const parsed = safe.messenger;
     if (!parsed?.ok) {
-      if (parsed?.code === "invalid_pickup_command")
-        return { kind: "text", text: "⚠️ ไม่สามารถบันทึกนัดรับได้" };
-      if (parsed?.code === "multiple_pickup_product_ids")
-        return { kind: "text", text: "⚠️ กรุณาระบุสินค้าเพียงรายการเดียว เช่น /pickup A-100" };
-      return { kind: "text", text: "⚠️ ไม่สามารถบันทึกแมสได้" };
+      const text =
+        parsed?.code === "invalid_pickup_command"
+          ? "⚠️ ไม่สามารถบันทึกนัดรับได้"
+          : parsed?.code === "multiple_pickup_product_ids"
+            ? "⚠️ กรุณาระบุสินค้าเพียงรายการเดียว เช่น /pickup A-100"
+            : "⚠️ ไม่สามารถบันทึกแมสได้";
+      await recordLineEventError(
+        deps.errorRepo,
+        safe,
+        {
+          errorScope: "user_input",
+          errorCategory: parsed?.code ?? "invalid_messenger_command",
+          errorMessage: text,
+        },
+        deps.clock,
+      );
+      return { kind: "text", text };
     }
     const c = parsed.command;
     result =
@@ -111,5 +137,16 @@ export async function prepareMessengerReply(
       kind: "flex",
       ...messengerOverviewCard(result.overview, deps.clock.now()),
     };
+  if (result.kind === "text") {
+    const business = classifyBusinessReplyError(result);
+    if (business) {
+      await recordLineEventError(
+        deps.errorRepo,
+        event,
+        { errorScope: "business", ...business },
+        deps.clock,
+      );
+    }
+  }
   return result;
 }

@@ -2,7 +2,14 @@ import { renderCommandReply } from "./reply-renderer";
 import { isMessengerEvent, prepareMessengerReply, messengerAccessAllowed } from "../messenger/line";
 import type { MessengerDeps } from "../messenger/types";
 import type { AuditLog } from "../db/audit";
+import type { LineCommandErrorRepository } from "../db/line-command-error-repository";
 import type { LineRepository } from "../db/line-repository";
+import {
+  classifyBusinessReplyError,
+  isLikelySlashCommand,
+  recordLineEventError,
+  recordLineRuntimeError,
+} from "./command-error";
 import type { IdGenerator } from "../shared/ids";
 import type { Clock } from "../shared/time";
 import type { InventoryClient } from "./airtable-inventory";
@@ -22,6 +29,7 @@ import type { LineActor, SupportedLineEvent } from "./types";
 
 export interface WebhookDeps extends ReadOnlyDeps, SoldoutDeps {
   messenger?: MessengerDeps;
+  errorRepo?: LineCommandErrorRepository;
   allowedGroupId?: string;
   allowedGroupIds?: string[];
   confirmationEnabled: boolean;
@@ -88,54 +96,148 @@ export async function prepareLineReply(
   deps: WebhookDeps,
   correlationId = event.webhookEventId,
 ): Promise<CommandReply | null> {
-  if (isMessengerEvent(event)) return prepareMessengerReply(event, deps.messenger);
+  if (isMessengerEvent(event)) {
+    if (!deps.messenger) {
+      const text = "⚠️ กรุณาตั้งค่าตารางแมสเซนเจอร์ก่อนใช้คำสั่งนี้";
+      await recordLineEventError(
+        deps.errorRepo,
+        event,
+        {
+          errorScope: "system",
+          errorCategory: "messenger_not_configured",
+          errorMessage: text,
+        },
+        deps.clock,
+      );
+      return { kind: "text", text };
+    }
+    return prepareMessengerReply(event, deps.messenger);
+  }
   if (event.type === "message") {
     const parsed = parseLineCommand(event.message.text);
-    if (!parsed.ok)
-      return parsed.code === "unknown_command"
-        ? null
-        : { kind: "text", text: parseErrorText(parsed.code) };
+    if (!parsed.ok) {
+      if (parsed.code === "unknown_command") {
+        if (isLikelySlashCommand(event.message.text)) {
+          await recordLineEventError(
+            deps.errorRepo,
+            event,
+            {
+              errorScope: "user_input",
+              errorCategory: "unknown_command",
+              errorMessage: parseErrorText(parsed.code),
+            },
+            deps.clock,
+          );
+        }
+        return null;
+      }
+      const text = parseErrorText(parsed.code);
+      await recordLineEventError(
+        deps.errorRepo,
+        event,
+        {
+          errorScope: "user_input",
+          errorCategory: parsed.code,
+          errorMessage: text,
+        },
+        deps.clock,
+      );
+      return { kind: "text", text };
+    }
     if (parsed.command.type === "inventory-status") {
-      return prepareInventoryStatus(parsed.command, await actorFor(event, deps.line), event.webhookEventId, deps);
+      const actor = await actorFor(event, deps.line);
+      const reply = await prepareInventoryStatus(parsed.command, actor, event.webhookEventId, deps);
+      const business = classifyBusinessReplyError(reply);
+      if (business) {
+        await recordLineEventError(
+          deps.errorRepo,
+          event,
+          { errorScope: "business", ...business, userDisplayName: actor.displayName },
+          deps.clock,
+        );
+      }
+      return reply;
     }
     if (parsed.command.type !== "soldout" && parsed.command.type !== "revert") {
-      const reply = await handleReadOnlyCommand(parsed.command, deps, event.webhookEventId);
-      return typeof reply === "string" ? { kind: "text", text: reply } : reply;
+      const rawReply = await handleReadOnlyCommand(parsed.command, deps, event.webhookEventId);
+      const reply: CommandReply = typeof rawReply === "string" ? { kind: "text", text: rawReply } : rawReply;
+      const business = classifyBusinessReplyError(reply);
+      if (business) {
+        await recordLineEventError(
+          deps.errorRepo,
+          event,
+          { errorScope: "business", ...business },
+          deps.clock,
+        );
+      }
+      return reply;
     }
     const actor = await actorFor(event, deps.line);
-    return parsed.command.type === "soldout"
-      ? prepareSoldout(
+    const reply = parsed.command.type === "soldout"
+      ? await prepareSoldout(
           parsed.command,
           actor,
           event.webhookEventId,
           deps.confirmationEnabled,
           deps,
         )
-      : prepareRevert(actor, event.webhookEventId, deps);
+      : await prepareRevert(actor, event.webhookEventId, deps);
+    const business = classifyBusinessReplyError(reply);
+    if (business) {
+      await recordLineEventError(
+        deps.errorRepo,
+        event,
+        { errorScope: "business", ...business, userDisplayName: actor.displayName },
+        deps.clock,
+      );
+    }
+    return reply;
   }
   const postback = parsePostback(event.postback.data);
-  if (postback === null) return { kind: "text", text: "คำยืนยันไม่ถูกต้อง" };
-  const actor = await actorFor(event, deps.line);
-  if (postback.action === "inventory-status") {
-    return resolveInventoryStatus(postback.decision, postback.token, actor, event.webhookEventId, correlationId, deps);
+  if (postback === null) {
+    const text = "คำยืนยันไม่ถูกต้อง";
+    await recordLineEventError(
+      deps.errorRepo,
+      event,
+      {
+        errorScope: "user_input",
+        errorCategory: "invalid_postback",
+        errorMessage: text,
+      },
+      deps.clock,
+    );
+    return { kind: "text", text };
   }
-  return postback.action === "soldout"
-    ? resolveSoldout(
-        postback.decision,
-        postback.token,
-        actor,
-        event.webhookEventId,
-        correlationId,
-        deps,
-      )
-    : resolveRevert(
-        postback.decision,
-        postback.token,
-        actor,
-        event.webhookEventId,
-        correlationId,
-        deps,
-      );
+  const actor = await actorFor(event, deps.line);
+  const reply = postback.action === "inventory-status"
+    ? await resolveInventoryStatus(postback.decision, postback.token, actor, event.webhookEventId, correlationId, deps)
+    : postback.action === "soldout"
+      ? await resolveSoldout(
+          postback.decision,
+          postback.token,
+          actor,
+          event.webhookEventId,
+          correlationId,
+          deps,
+        )
+      : await resolveRevert(
+          postback.decision,
+          postback.token,
+          actor,
+          event.webhookEventId,
+          correlationId,
+          deps,
+        );
+  const business = classifyBusinessReplyError(reply);
+  if (business) {
+    await recordLineEventError(
+      deps.errorRepo,
+      event,
+      { errorScope: "business", ...business, userDisplayName: actor.displayName },
+      deps.clock,
+    );
+  }
+  return reply;
 }
 
 export async function processLineEvents(
@@ -181,8 +283,19 @@ export async function processLineEvents(
       }
       const deliver = async (reply: CommandReply) => {
         if (isMessengerEvent(event) && deps.messenger && !(await messengerAccessAllowed(event, deps.messenger))) {
+          const text = "⚠️ สิทธิ์หรือการตั้งค่าเปลี่ยนแล้ว กรุณาขอรายการใหม่";
+          await recordLineEventError(
+            deps.errorRepo,
+            event,
+            {
+              errorScope: "business",
+              errorCategory: "access_or_settings_changed",
+              errorMessage: text,
+            },
+            deps.clock,
+          );
           dispatchStarted = true;
-          await deps.line.replyText(event.replyToken, "⚠️ สิทธิ์หรือการตั้งค่าเปลี่ยนแล้ว กรุณาขอรายการใหม่");
+          await deps.line.replyText(event.replyToken, text);
           return;
         }
         await deps.repo.saveEventReply(event.webhookEventId, reply);
@@ -197,6 +310,7 @@ export async function processLineEvents(
       const reply = await prepareLineReply(event, deps, correlationId);
       if (reply !== null) await deliver(reply);
     } catch (error) {
+      await recordLineRuntimeError(deps.errorRepo, event, error, deps.clock);
       failures.push(error);
       if (claimed && !dispatchStarted) {
         try {

@@ -5,7 +5,9 @@ import {
 } from "cloudflare:workers";
 import type { Env } from "../env";
 import { createLineMutationRepository } from "../db/line-mutation-repository";
+import { createLineCommandErrorRepository, safeRecordCommandError } from "../db/line-command-error-repository";
 import { createLineRepository } from "../db/line-repository";
+import { classifyRuntimeError } from "./command-error";
 import { createInventoryClient } from "./airtable-inventory";
 import {
   checkLateMutation,
@@ -88,6 +90,7 @@ export class LineMutationFollowupWorkflow extends WorkflowEntrypoint<
     const clock = { now: () => new Date() };
     const ids = { next: () => crypto.randomUUID() };
     const mutationRepo = createLineMutationRepository(this.env.DB, clock);
+    const errorRepo = createLineCommandErrorRepository(this.env.DB, clock);
     const inventory = createInventoryClient({
       baseId: config.airtableBaseId,
       tableId: config.airtableProductsTableId,
@@ -98,53 +101,84 @@ export class LineMutationFollowupWorkflow extends WorkflowEntrypoint<
     return runMutationFollowup(step, {
       now: () => Date.now(),
       registeredAt: event.payload.registeredAt,
-      check: () =>
-        checkLateMutation(event.payload, event.instanceId, {
-          mutationRepo,
-          inventory,
-          ids,
-          repo: createLineRepository(this.env.DB, ids, clock),
-          async sameConnection(first, second) {
-            const a = await readPendingContext(thisEnv.DB, first),
-              b = await readPendingContext(thisEnv.DB, second);
-            if (!a || !b) return thisEnv.CONFIGURATION_MODE !== "d1";
-            return (
-              a.settings.config.airtableBaseId ===
-                b.settings.config.airtableBaseId &&
-              a.settings.config.airtableProductsTableId ===
-                b.settings.config.airtableProductsTableId
-            );
-          },
-          async status(id) {
-            try {
-              return executionStatus(
-                (await (await thisEnv.LINE_COMMAND_WORKFLOW.get(id)).status())
-                  .status,
+      check: async () => {
+        try {
+          return await checkLateMutation(event.payload, event.instanceId, {
+            mutationRepo,
+            inventory,
+            ids,
+            repo: createLineRepository(this.env.DB, ids, clock),
+            async sameConnection(first, second) {
+              const a = await readPendingContext(thisEnv.DB, first),
+                b = await readPendingContext(thisEnv.DB, second);
+              if (!a || !b) return thisEnv.CONFIGURATION_MODE !== "d1";
+              return (
+                a.settings.config.airtableBaseId ===
+                  b.settings.config.airtableBaseId &&
+                a.settings.config.airtableProductsTableId ===
+                  b.settings.config.airtableProductsTableId
               );
-            } catch {
+            },
+            async status(id) {
               try {
                 return executionStatus(
-                  (
-                    await (
-                      await thisEnv.LINE_MUTATION_FOLLOWUP_WORKFLOW.get(id)
-                    ).status()
-                  ).status,
+                  (await (await thisEnv.LINE_COMMAND_WORKFLOW.get(id)).status())
+                    .status,
                 );
               } catch {
-                return "unknown";
+                try {
+                  return executionStatus(
+                    (
+                      await (
+                        await thisEnv.LINE_MUTATION_FOLLOWUP_WORKFLOW.get(id)
+                      ).status()
+                    ).status,
+                  );
+                } catch {
+                  return "unknown";
+                }
               }
-            }
-          },
-          registerFollowup: async () => {
-            throw new Error("Follow-up cannot register another monitor");
-          },
-        }),
-      markEnded: (state) =>
-        mutationRepo.markMonitoring(
+            },
+            registerFollowup: async () => {
+              throw new Error("Follow-up cannot register another monitor");
+            },
+          });
+        } catch (error) {
+          const { errorCategory, errorMessage } = classifyRuntimeError(error);
+          await safeRecordCommandError(errorRepo, {
+            eventId: `followup:${event.payload.pendingToken}:${event.instanceId}`,
+            groupId: context.replyGroupId ?? "unknown",
+            userId: "system",
+            eventType: "followup",
+            commandName: "followup:mutation",
+            rawInput: event.payload.productId,
+            errorScope: "system",
+            errorCategory: `followup_${errorCategory}`,
+            errorMessage,
+          });
+          throw error;
+        }
+      },
+      markEnded: async (state) => {
+        if (state === "unresolved") {
+          await safeRecordCommandError(errorRepo, {
+            eventId: `followup:${event.payload.pendingToken}`,
+            groupId: context.replyGroupId ?? "unknown",
+            userId: "system",
+            eventType: "followup",
+            commandName: "followup:mutation",
+            rawInput: event.payload.productId,
+            errorScope: "system",
+            errorCategory: "mutation_followup_unresolved",
+            errorMessage: recoveryConflictText(event.payload.productId),
+          });
+        }
+        await mutationRepo.markMonitoring(
           event.payload.pendingToken,
           state,
           event.instanceId,
-        ),
+        );
+      },
       notify: async (key) => {
         if (!context.replyGroupId) return;
         if (
