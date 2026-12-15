@@ -64,7 +64,7 @@ export async function prepareMessengerReply(
     if (!action) return { kind: "text", text: "⚠️ ปุ่มแมสเซนเจอร์ไม่ถูกต้อง" };
     result = await handleMessengerAction(
       action,
-      { groupId: event.source.groupId, userId: event.source.userId },
+      { groupId: event.source.groupId, userId: event.source.userId, eventId: event.webhookEventId },
       deps,
     );
   } else {

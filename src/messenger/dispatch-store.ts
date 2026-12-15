@@ -37,7 +37,7 @@ const boardJob = (r: JobRow): DispatchJob => ({
   submitter: r.submitter_name, scheduledAt: r.scheduled_at, recordedAt: r.registered_at,
   claimedBy: r.claimed_by_name ?? r.claimed_by, version: r.version,
 });
-const lineDelivery = (r: JobRow): Delivery => ({
+const lineDelivery = (r: JobRow): Delivery & { version: number } => ({
   version: r.version, id: r.id, recordId: r.legacy_record_id ?? r.id, productRecordId: r.product_record_id,
   productId: r.product_id, scheduledAt: r.scheduled_at ?? r.registered_at,
   registeredAt: r.registered_at, scheduleType: r.schedule_type === "Scheduled" ? "Scheduled" : "Immediate",
@@ -61,9 +61,16 @@ export function createDispatchStore(db: D1Database) {
       .bind(id, ...groups).first<JobRow>();
   }
   async function get(recordId: string) {
-    const result = await db.prepare("SELECT * FROM dispatch_jobs WHERE id=? OR legacy_record_id=?")
-      .bind(recordId, recordId).first<JobRow>();
-    return result ? lineDelivery(result) : null;
+    const result = await db.prepare(`SELECT j.*, json_extract(i.payload_json, '$.eventId') AS completion_event_id
+      FROM dispatch_jobs j LEFT JOIN messenger_write_intents i
+        ON j.stage='sent' AND i.business_key=json_array('dispatch-complete',j.id,j.version-1)
+      WHERE j.id=? OR j.legacy_record_id=?`)
+      .bind(recordId, recordId).first<JobRow & { completion_event_id: string | null }>();
+    if (!result) return null;
+    return {
+      ...lineDelivery(result),
+      ...(result.completion_event_id ? { completionEventId: result.completion_event_id } : {}),
+    };
   }
   return {
     ready, version,
@@ -244,13 +251,31 @@ export function createDispatchStore(db: D1Database) {
         .bind(...groups, day).all<JobRow>();
       return result.results.map(lineDelivery);
     },
-    async complete(recordId: string, c: Completion, expectedVersion?: number) {
-      const r = await db.prepare("SELECT * FROM dispatch_jobs WHERE id=? OR legacy_record_id=?").bind(recordId, recordId).first<JobRow>();
-      if (!r || (expectedVersion !== undefined && r.version !== expectedVersion)) return null;
-      if (r.stage === "sent") return lineDelivery(r);
-      await db.prepare(`UPDATE dispatch_jobs SET stage='sent',completed_at=?,completed_by_user_id=?,completed_by_name=?,version=version+1
-        WHERE id=? AND version=? AND stage=? AND EXISTS(SELECT 1 FROM dispatch_meta WHERE id=1 AND active=1)`)
-        .bind(c.at, c.userId, c.name, r.id, r.version, r.stage).run();
+    async complete(recordId: string, c: Completion, expectedVersion?: number, eventId?: string) {
+      const job = await get(recordId);
+      if (!job || (expectedVersion !== undefined && job.version !== expectedVersion)) {
+        return eventId && job?.status === "Done" ? job : null;
+      }
+      if (job.status === "Done") return job;
+      const intentId = eventId ? JSON.stringify(["dispatch-complete", eventId]) : null;
+      const businessKey = JSON.stringify(["dispatch-complete", job.id, job.version]);
+      const eligible = "id=? AND version=? AND stage!='sent' AND EXISTS(SELECT 1 FROM dispatch_meta WHERE id=1 AND active=1)";
+      const update = db.prepare(`UPDATE dispatch_jobs
+        SET stage='sent',completed_at=?,completed_by_user_id=?,completed_by_name=?,version=version+1
+        WHERE ${eligible}
+          AND (? IS NULL OR EXISTS(SELECT 1 FROM messenger_write_intents WHERE id=? AND business_key=?))`)
+        .bind(c.at, c.userId, c.name, job.id, job.version, intentId, intentId, businessKey);
+      if (intentId) {
+        await db.batch([
+          db.prepare(`INSERT INTO messenger_write_intents (id,kind,business_key,payload_json,phase,record_id)
+            SELECT ?,'completion',?,?,'observed',? FROM dispatch_jobs WHERE ${eligible}
+            ON CONFLICT DO NOTHING`)
+            .bind(intentId, businessKey, JSON.stringify({ eventId, completion: c }), recordId, job.id, job.version),
+          update,
+        ]);
+      } else {
+        await update.run();
+      }
       return get(recordId);
     },
 

@@ -17,6 +17,7 @@ export type DeliveryConnection = {
 };
 export interface Delivery {
   version?: number;
+  completionEventId?: string;
   id: string;
   recordId: string;
   productRecordId: string;
@@ -39,6 +40,7 @@ export type CreateDelivery = Omit<
   Delivery,
   | "recordId"
   | "version"
+  | "completionEventId"
   | "status"
   | "completedAt"
   | "completedByUserId"
@@ -72,6 +74,7 @@ export type Overview = {
   actions: Record<string, { quote: string | null; complete: string | null }>;
 };
 export type MessengerResult =
+  | { kind: "silent" }
   | { kind: "overview"; overview: Overview }
   | { kind: "text"; text: string }
   | { kind: "quote"; text: string; quoteToken: string };

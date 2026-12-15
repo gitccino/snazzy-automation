@@ -328,7 +328,7 @@ async function reconcileRegistration(
 
 export async function handleMessengerAction(
   action: MessengerAction,
-  actor: { groupId: string; userId: string },
+  actor: { groupId: string; userId: string; eventId?: string },
   deps: MessengerDeps,
 ): Promise<MessengerResult> {
   const policy = await policyFor(actor.groupId, deps);
@@ -386,20 +386,25 @@ export async function handleMessengerAction(
       );
     }
   };
-  if (d.status === "Done") {
-    if (prior && confirmsCompletion(d, prior))
-      await recordConfirmedObservation(prior.id, d.recordId, deps);
-    return refreshed();
-  }
-  if (deps.dispatch) {
+  if (deps.dispatch && d.status !== "Done") {
     const profile = await deps.profile(actor.groupId, actor.userId);
     if (!profile.displayName.trim()) throw new Error("Messenger profile unavailable");
     const latest = await policyFor(actor.groupId, deps);
     if (!latest?.completionUserIds.includes(actor.userId) || !latest.allowedGroupIds.includes(d.sourceGroupId)) return unavailable();
     const completed = await deps.dispatch.complete(d.recordId, {
       at: deps.clock.now().toISOString(), userId: actor.userId, name: profile.displayName,
-    }, binding.dispatchVersion);
-    return completed?.status === "Done" ? refreshed() : stale();
+    }, binding.dispatchVersion, actor.eventId);
+    if (!completed || completed.status !== "Done" || !sameTask(completed, binding)) return stale();
+    d = completed;
+  }
+  if (d.status === "Done") {
+    if (d.completionEventId) {
+      if (binding.dispatchVersion !== undefined && d.version !== binding.dispatchVersion + 1) return stale();
+      if (actor.eventId && actor.eventId !== d.completionEventId) return { kind: "silent" };
+    }
+    if (prior && confirmsCompletion(d, prior))
+      await recordConfirmedObservation(prior.id, d.recordId, deps);
+    return refreshed();
   }
   const cycle =
     prior?.phase === "observed"

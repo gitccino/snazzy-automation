@@ -24,6 +24,7 @@ function deps(): WebhookDeps {
     findPendingBySourceEvent: vi.fn(),
     createPending: vi.fn(),
     claimPending: vi.fn(),
+    isDuplicateSoldoutApproval: vi.fn().mockResolvedValue(false),
     setPendingAfter: vi.fn(),
     resetPending: vi.fn(),
     resolvePending: vi.fn(),

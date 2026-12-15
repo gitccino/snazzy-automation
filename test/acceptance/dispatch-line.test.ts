@@ -256,7 +256,7 @@ async function completionFixture() {
   const f = fixture();
   await f.route(f.event("/mess A-2 แมสเลย"));
   await f.run();
-  await f.route(f.event("/mess-overview"));
+  await f.route(f.event("/book"));
   await f.run();
   const [job] = (await store.board("2026-11-14", ["CtestGroup"])).jobs;
   if (!job) throw new Error("missing_job");
@@ -316,6 +316,78 @@ it("sends one updated /book card for six distinct taps and Workflow recovery", a
   const replies = f.replies().map(([, init]) => JSON.parse(String(init?.body)).messages);
   expect(replies.map(messages => messages[0]?.altText ?? messages[0]?.text))
     .toEqual([expect.stringContaining("เสร็จสิ้น 1")]);
+});
+
+it("lets Workflow recover the original /book reply when the direct refresh runs past its deadline", async () => {
+  const f = await completionFixture();
+  let markRefreshing!: () => void;
+  const refreshing = new Promise<void>(resolve => { markRefreshing = resolve; });
+  let resumeRefresh!: () => void;
+  const refreshGate = new Promise<void>(resolve => { resumeRefresh = resolve; });
+  const fetch = f.providers.getMockImplementation()!;
+  let paused = false;
+  f.providers.mockImplementation(async (url, init) => {
+    if (!paused && String(url).endsWith("/summary")) {
+      paused = true;
+      markRefreshing();
+      await refreshGate;
+    }
+    return fetch(url, init);
+  });
+  const original = { ...f.action(), replyToken: "original-reply" };
+  const direct = f.route(original);
+  await refreshing;
+  try {
+    expect(await f.details()).toMatchObject({ stage: "sent", version: 2 });
+    await f.route({ ...f.action(), replyToken: "duplicate-reply" });
+    expect(f.replies()).toHaveLength(0);
+    await f.recover(original);
+  } finally {
+    resumeRefresh();
+    await direct;
+  }
+  const replies = f.replies().map(([, init]) => JSON.parse(String(init?.body)));
+  expect(replies).toEqual([{
+    replyToken: "original-reply",
+    messages: [expect.objectContaining({ type: "flex", altText: expect.stringContaining("เสร็จสิ้น 1") })],
+  }]);
+  expect(await f.details()).toMatchObject({ stage: "sent", version: 2 });
+});
+
+it("keeps /book completion available for a fresh card after a stale button", async () => {
+  const f = await completionFixture();
+  const job = (await f.details())!;
+  expect(await store.edit(job.id, ["CtestGroup"], { version: job.version, stage: "preparing" },
+    { id: staff, name: "Staff" }, "2026-11-14T01:00:00.000Z")).toBe("updated");
+  await f.route(f.action());
+  expect(await f.details()).toMatchObject({ stage: "preparing", version: 2 });
+
+  await f.route(f.event("/book"));
+  const card = await f.run();
+  const token = /messenger=complete&token=([-A-Za-z0-9]+)/.exec(JSON.stringify(card))?.[1];
+  if (!token) throw new Error("missing_current_completion_button");
+  await f.route({ ...f.action(), postback: { data: `messenger=complete&token=${token}` } });
+  expect(await f.details()).toMatchObject({ stage: "sent", version: 3 });
+  const replies = f.replies().map(([, init]) => JSON.parse(String(init?.body)).messages[0]);
+  expect(replies).toEqual([
+    { type: "text", text: expect.stringContaining("ข้อมูลรายการเปลี่ยนแล้ว") },
+    expect.objectContaining({ type: "flex", altText: expect.stringContaining("เสร็จสิ้น 1") }),
+  ]);
+
+  await f.route(f.event("/mess A-3 แมสเลย"));
+  await f.run();
+  await f.route(f.event("/book"));
+  const nextCard = await f.run();
+  const nextButton = /messenger=complete&token=([-A-Za-z0-9]+)/.exec(JSON.stringify(nextCard))?.[0];
+  if (!nextButton) throw new Error("missing_next_completion_button");
+  await f.route({ ...f.action(), postback: { data: nextButton } });
+  const board = await store.board("2026-11-14", ["CtestGroup"]);
+  expect(board.jobs).toEqual(expect.arrayContaining([
+    expect.objectContaining({ productId: "A-2", stage: "sent", version: 3 }),
+    expect.objectContaining({ productId: "A-3", stage: "sent", version: 2 }),
+  ]));
+  const [, init] = f.replies().at(-1)!;
+  expect(JSON.parse(String(init?.body)).messages[0].altText).toContain("เสร็จสิ้น 2");
 });
 
 it("recovers a Dispatch completion after the webhook attempt fails before writing the job", async () => {

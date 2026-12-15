@@ -107,6 +107,7 @@ export interface LinePostbackEvent {
   type: "postback";
   webhookEventId: string;
   replyToken: string;
+  timestamp?: number;
   source: { type: "group"; groupId: string; userId: string };
   postback: { data: string };
 }
@@ -132,6 +133,7 @@ const SupportedLineEventSchema = z.discriminatedUnion("type", [
     type: z.literal("postback"),
     webhookEventId: z.string().min(1),
     replyToken: z.string().min(1),
+    timestamp: z.number().int().nonnegative().optional().catch(undefined),
     source: GroupSourceSchema,
     postback: z.object({ data: z.string().min(1) }),
   }),

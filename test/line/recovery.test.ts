@@ -147,9 +147,10 @@ it.each(["ready", "busy"] as const)("replies once when distinct soldout approval
   const pending = (await h.d.repo.findPendingBySourceEvent(h.source("sale")))!;
   h.line.sendReplyMessages.mockClear();
 
-  const tap = (name: string) => processLineEvents([{
-    type: "postback", source: { ...h.message(name, "").source },
+  const tap = (name: string, timestamp = h.d.clock.now().getTime()) => processLineEvents([{
+    type: "postback", source: h.message(name, "").source,
     webhookEventId: h.source(name), replyToken: `reply-${name}`,
+    timestamp,
     postback: { data: `action=soldout&decision=approve&token=${pending.token}` },
   }], h.d);
   let markWriting!: () => void;
@@ -173,12 +174,44 @@ it.each(["ready", "busy"] as const)("replies once when distinct soldout approval
     await first;
   }
   await tap("immediate");
+  const timestamp = h.d.clock.now().getTime() + 500;
+  h.setTime("2026-09-01T10:00:02.000Z");
+  await tap("processed-late", timestamp);
   await tap("first");
 
   expect(h.writes).toHaveLength(1);
   expect(h.line.sendReplyMessages.mock.calls).toEqual([
     ["reply-first", [{ type: "text", text: `บันทึกรายการขาย ${h.productId} เรียบร้อยแล้ว` }]],
   ]);
+  await tap("late");
+  expect(h.line.sendReplyMessages).toHaveBeenLastCalledWith("reply-late", [
+    { type: "text", text: "⚠️ คำยืนยันหมดอายุหรือถูกใช้แล้ว" },
+  ]);
+  expect(h.writes).toHaveLength(1);
+});
+
+it("scopes sale approval deduplication to the confirmation and its group", async () => {
+  const first = setup();
+  const second = setup();
+  const actor = first.actor;
+  const firstConfirmation = await prepareSoldout(
+    { productId: first.productId, soldPrice: 100 }, actor, first.source("sale"), true, first.d,
+  );
+  const secondConfirmation = await prepareSoldout(
+    { productId: second.productId, soldPrice: 200 }, actor, second.source("sale"), true, second.d,
+  );
+  if (firstConfirmation.kind !== "buttons" || secondConfirmation.kind !== "buttons")
+    throw new Error("missing_sale_confirmation");
+
+  const firstToken = new URLSearchParams(firstConfirmation.approveData).get("token")!;
+  const secondToken = new URLSearchParams(secondConfirmation.approveData).get("token")!;
+  await resolveSoldout("approve", firstToken, actor, first.source("approve"), "corr-first", first.d);
+  expect(await resolveSoldout("approve", firstToken, second.actor, second.source("foreign"), "corr-foreign", first.d))
+    .toEqual({ kind: "text", text: "⚠️ คำยืนยันหมดอายุหรือถูกใช้แล้ว" });
+  expect(await resolveSoldout("approve", secondToken, actor, second.source("approve"), "corr-second", second.d))
+    .toMatchObject({ kind: "text", text: expect.stringContaining(second.productId) });
+  expect(first.writes).toHaveLength(1);
+  expect(second.writes).toHaveLength(1);
 });
 
 it.each([
