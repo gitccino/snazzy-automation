@@ -68,13 +68,8 @@ function parseRetryAfterMs(header: string | null, nowMs: number): number | null 
   return Math.max(0, parsedDate - nowMs);
 }
 
-function isRedirectFailure(error: unknown): boolean {
-  let current = error;
-  for (let depth = 0; depth < 3 && current instanceof Error; depth++) {
-    if (/redirect/i.test(current.message)) return true;
-    current = current.cause;
-  }
-  return false;
+function isRedirectStatus(status: number): boolean {
+  return status >= 300 && status < 400;
 }
 
 function collectCallerSignals(
@@ -208,8 +203,9 @@ function buildFetchCall(
   enforceNoRedirect: boolean,
   signal: AbortSignal,
 ): [RequestInfo | URL, RequestInit | undefined] {
+  // workerd rejects redirect:"error"; use "manual" and block 3xx responses explicitly.
   const redirect: RequestInit["redirect"] =
-    enforceNoRedirect && init?.redirect === undefined ? "error" : init?.redirect;
+    enforceNoRedirect && init?.redirect === undefined ? "manual" : init?.redirect;
   if (!(input instanceof Request)) {
     return [
       input,
@@ -295,7 +291,6 @@ export function createLineCommandFetch(
   let writeDispatched = false;
 
   return async (input, init) => {
-    const transport = rawFetch ?? globalThis.fetch;
     const startMs = now();
     const url = parseTargetUrl(input);
     const host = classifyHost(url);
@@ -385,21 +380,26 @@ export function createLineCommandFetch(
           enforceNoRedirect,
           attemptController.signal,
         );
-        const response = await transport(reqInput, reqInit);
+        const response = await (rawFetch ? rawFetch(reqInput, reqInit) : fetch(reqInput, reqInit));
+        if (enforceNoRedirect && isRedirectStatus(response.status)) {
+          void response.body?.cancel().catch(() => {});
+          logger.error("Provider redirect blocked", {
+            requestId: context.requestId,
+            commandType: context.commandType,
+            host,
+            method,
+            status: response.status,
+          });
+          throw new OperationalError("provider_redirect_blocked", "Provider redirect blocked", false);
+        }
         if (response.ok && !lineReply && host === "api.airtable.com" && response.status !== 204) {
           const bytes = await readBytesWithSignal(response, attemptController.signal);
           return rebuildBufferedResponse(response, bytes);
         }
         return response;
       } catch (error) {
-        if (enforceNoRedirect && isRedirectFailure(error)) {
-          logger.error("Provider redirect blocked", {
-            requestId: context.requestId,
-            commandType: context.commandType,
-            host,
-            method,
-          });
-          throw new OperationalError("provider_redirect_blocked", "Provider redirect blocked", false, { cause: error });
+        if (error instanceof OperationalError && error.code === "provider_redirect_blocked") {
+          throw error;
         }
         const facts: ProviderFailureFacts = {
           host,
@@ -483,7 +483,19 @@ export function createLineCommandFetch(
           enforceNoRedirect,
           attemptController.signal,
         );
-        const response = await transport(reqInput, reqInit);
+        const response = await (rawFetch ? rawFetch(reqInput, reqInit) : fetch(reqInput, reqInit));
+
+        if (enforceNoRedirect && isRedirectStatus(response.status)) {
+          void response.body?.cancel().catch(() => {});
+          logger.error("Provider redirect blocked", {
+            requestId: context.requestId,
+            commandType: context.commandType,
+            host,
+            method,
+            status: response.status,
+          });
+          throw new OperationalError("provider_redirect_blocked", "Provider redirect blocked", false);
+        }
 
         if (response.ok) {
           if (method === "HEAD" || response.status === 204) return response;
@@ -514,14 +526,8 @@ export function createLineCommandFetch(
           retryWaitMs = retryAfterMs !== null ? Math.max(defaultDelay, retryAfterMs) : defaultDelay;
         }
       } catch (error) {
-        if (enforceNoRedirect && isRedirectFailure(error)) {
-          logger.error("Provider redirect blocked", {
-            requestId: context.requestId,
-            commandType: context.commandType,
-            host,
-            method,
-          });
-          throw new OperationalError("provider_redirect_blocked", "Provider redirect blocked", false, { cause: error });
+        if (error instanceof OperationalError && error.code === "provider_redirect_blocked") {
+          throw error;
         }
         thrownCause = error;
         failureCause = classifyThrownError(error, abortReason, callerSignals);
@@ -599,7 +605,6 @@ export function createOneShotProviderFetch(
   timeoutMs = ONE_SHOT_ATTEMPT_MS,
 ): typeof fetch {
   return async (input, init) => {
-    const transport = rawFetch ?? globalThis.fetch;
     const startMs = Date.now();
     const url = parseTargetUrl(input);
     const host = classifyHost(url);
@@ -642,10 +647,15 @@ export function createOneShotProviderFetch(
         enforceNoRedirect,
         attemptController.signal,
       );
-      return await transport(reqInput, reqInit);
+      const response = await (rawFetch ? rawFetch(reqInput, reqInit) : fetch(reqInput, reqInit));
+      if (enforceNoRedirect && isRedirectStatus(response.status)) {
+        void response.body?.cancel().catch(() => {});
+        throw new OperationalError("provider_redirect_blocked", "Provider redirect blocked", false);
+      }
+      return response;
     } catch (error) {
-      if (enforceNoRedirect && isRedirectFailure(error)) {
-        throw new OperationalError("provider_redirect_blocked", "Provider redirect blocked", false, { cause: error });
+      if (error instanceof OperationalError && error.code === "provider_redirect_blocked") {
+        throw error;
       }
       const facts: ProviderFailureFacts = {
         host,

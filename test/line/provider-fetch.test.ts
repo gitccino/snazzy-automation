@@ -276,7 +276,7 @@ describe("createLineCommandFetch", () => {
     const patchRes = await scoped(AIRTABLE_URL, { method: "PATCH", body: JSON.stringify({ fields: {} }) });
     expect(patchRes.status).toBe(200);
     expect(patchCalls).toBe(1);
-    expect(seenRedirect).toBe("error");
+    expect(seenRedirect).toBe("manual");
 
     const readAfterWritePromise = scoped(AIRTABLE_URL).catch((err) => err);
     await vi.advanceTimersByTimeAsync(1_000);
@@ -307,7 +307,7 @@ describe("createLineCommandFetch", () => {
         return Response.json({ records: [] });
       }
       if (url.pathname === "/v2/bot/message/reply") {
-        expect(init?.redirect).toBe("error");
+        expect(init?.redirect).toBe("manual");
         return Response.json({});
       }
       throw new Error("unexpected");
@@ -333,14 +333,20 @@ describe("createLineCommandFetch", () => {
     expect(replyRes.status).toBe(200);
   });
 
-  it("refuses redirect failures without retrying and keeps logs free of tokens and URLs", async () => {
+  it("blocks 3xx redirects without retrying, uses workerd-valid RequestInit, and keeps logs free of tokens and URLs", async () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     let calls = 0;
     const scoped = createLineCommandFetch(
       { receivedAt: new Date().toISOString(), requestId: "req-redirect", commandType: "search" },
-      async () => {
+      async (input, init) => {
+        // Construct a real workerd Request to catch invalid RequestInit options like redirect:"error".
+        const validated = new Request(input, init);
+        expect(validated.redirect).toBe("manual");
         calls += 1;
-        throw new TypeError("fetch failed", { cause: new Error("unexpected redirect to https://evil.example/steal?token=patSecret1234567890.abc") });
+        return new Response(null, {
+          status: 307,
+          headers: { location: "https://evil.example/steal?token=patSecret1234567890.abc" },
+        });
       },
     );
     const err = await scoped(AIRTABLE_URL, { headers: { Authorization: "Bearer patSecret1234567890.abc" } }).catch((e) => e);
