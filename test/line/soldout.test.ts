@@ -74,6 +74,7 @@ function deps(found: InventoryProduct | null = product) {
     findPendingBySourceEvent: vi.fn().mockResolvedValue(null),
     createPending: vi.fn().mockImplementation(async (value) => value),
     claimPending: vi.fn(),
+    isDuplicateSoldoutApproval: vi.fn().mockResolvedValue(false),
     setPendingAfter: vi.fn().mockResolvedValue(undefined),
     resetPending: vi.fn().mockResolvedValue(undefined),
     resolvePending: vi.fn().mockResolvedValue(undefined),

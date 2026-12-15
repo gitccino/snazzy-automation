@@ -21,7 +21,10 @@ import type {
 import type { SearchCardReply } from "./search-card";
 import type { InventoryStatusCommand } from "./inventory-status-rules";
 
+const approvalRepeatWindowMs = 1_000;
+
 export type CommandReply = (
+  | { kind: "silent"; text?: never }
   | { kind: "quoted-text"; text: string; quoteToken: string }
   | SearchCardReply
   | {
@@ -195,15 +198,13 @@ export async function resolveSoldout(
   applyEventId: string,
   correlationId: string,
   deps: SoldoutDeps,
+  tappedAt?: number,
 ): Promise<CommandReply> {
+  const startedAt = deps.clock.now().getTime();
+  const recentSince = new Date(Math.min(tappedAt ?? startedAt, startedAt) - approvalRepeatWindowMs).toISOString();
   const recovery = await deps.mutation.recoverToken(token, actor.groupId);
-  if (recovery.status === "busy")
-    return {
-      kind: "text",
-      text: "⚠️ มีงานปรับปรุงสินค้ากำลังทำงานอยู่ กรุณาลองอีกครั้งภายหลัง",
-    };
   const nowIso = deps.clock.now().toISOString();
-  const pending = await deps.repo.claimPending(
+  const pending = recovery.status === "busy" ? null : await deps.repo.claimPending(
     token,
     actor.groupId,
     "soldout",
@@ -211,7 +212,15 @@ export async function resolveSoldout(
     nowIso,
   );
   if (pending === null) {
-    return { kind: "text", text: soldoutMessages.expired };
+    if (decision === "approve" && await deps.repo.isDuplicateSoldoutApproval(
+      token, actor.groupId, applyEventId, recentSince,
+    )) return { kind: "silent" };
+    return {
+      kind: "text",
+      text: recovery.status === "busy"
+        ? "⚠️ มีงานปรับปรุงสินค้ากำลังทำงานอยู่ กรุณาลองอีกครั้งภายหลัง"
+        : soldoutMessages.expired,
+    };
   }
   if (pending.status === "approved" && pending.soldPrice !== null) {
     return { kind: "text", text: soldoutMessages.success(pending.productId) };
@@ -281,7 +290,7 @@ export async function resolveSoldout(
     return {
       kind: "text",
       text: soldoutMessages.success(pending.productId),
-      recoveryWarning: recovery.warning,
+      recoveryWarning: recovery.status === "ready" ? recovery.warning : undefined,
     };
   } catch (error) {
     if (mutationIntentPersisted) {

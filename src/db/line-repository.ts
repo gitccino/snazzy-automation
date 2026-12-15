@@ -19,6 +19,7 @@ export interface LineRepository {
   findPendingBySourceEvent(sourceEventId: string): Promise<PendingLineCommand | null>;
   createPending(command: PendingLineCommand): Promise<PendingLineCommand | null>;
   claimPending(token: string, groupId: string, kind: PendingLineCommand["kind"], eventId: string, nowIso: string, requesterUserId?: string): Promise<PendingLineCommand | null>;
+  isDuplicateSoldoutApproval(token: string, groupId: string, eventId: string, recentSince: string): Promise<boolean>;
   setPendingAfter(token: string, eventId: string, after: SaleValues): Promise<void>;
   resetPending(token: string, eventId: string): Promise<void>;
   resolvePending(token: string, eventId: string, status: "rejected" | "expired", resolverActor: string): Promise<void>;
@@ -131,6 +132,13 @@ export function createLineRepository(db: D1Database, ids: IdGenerator, clock: Cl
               )))) RETURNING *`)
         .bind(eventId, token, groupId, kind, requester, eventId, nowIso, groupId).first<Record<string, unknown>>();
       return row ? parsePending(row) : null;
+    },
+    async isDuplicateSoldoutApproval(token, groupId, eventId, recentSince) {
+      const row = await db.prepare(`SELECT 1 FROM pending_line_commands
+        WHERE token = ? AND group_id = ? AND kind = 'soldout' AND apply_event_id != ?
+          AND (status = 'applying' OR (status = 'approved' AND resolved_at >= ?))`)
+        .bind(token, groupId, eventId, recentSince).first();
+      return row !== null;
     },
     async setPendingAfter(token, eventId, after) {
       await db.prepare("UPDATE pending_line_commands SET after_json = ? WHERE token = ? AND status = 'applying' AND apply_event_id = ?")

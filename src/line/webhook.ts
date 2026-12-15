@@ -113,7 +113,7 @@ async function actorFor(
 
 export async function sendCommandReply(replyToken: string, reply: CommandReply, line: LineClient, publicBaseUrl: string): Promise<void> {
   const messages = renderCommandReply(reply, publicBaseUrl);
-  await line.sendReplyMessages(replyToken, messages);
+  if (messages.length > 0) await line.sendReplyMessages(replyToken, messages);
 }
 
 export async function prepareLineReply(
@@ -163,6 +163,7 @@ export async function prepareLineReply(
         event.webhookEventId,
         correlationId,
         deps,
+        event.timestamp,
       )
     : resolveRevert(
         postback.decision,

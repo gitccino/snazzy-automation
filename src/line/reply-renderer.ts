@@ -45,6 +45,7 @@ export function renderButtons(altText: string, text: string, buttons: LineButton
   } }];
 }
 export function renderCommandReply(reply: CommandReply, publicBaseUrl: string): LineReplyMessage[] {
+  if (reply.kind === 'silent') return [];
   const flex = (text:string, contents:Record<string,unknown>):LineReplyMessage[] => [{type:'flex',altText:text.slice(0,1500).replace(/[\uD800-\uDBFF]$/, ''),contents:addRecoveryWarning(contents,reply.recoveryWarning)}];
   if (reply.kind === 'quoted-text') return [{type:'text',text:reply.text,quoteToken:reply.quoteToken}];
   if (reply.kind === 'flex') return flex(reply.text,reply.contents);

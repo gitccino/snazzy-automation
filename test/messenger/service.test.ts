@@ -233,10 +233,14 @@ it("does not consume the sole dispatch when authorization is revoked before writ
     ...policy,
     completionUserIds: ++checks === 2 ? [] : ["book"],
   });
-  await handleMessengerAction(action, { groupId: "C1", userId: "book" }, deps);
+  await handleMessengerAction(action, { groupId: "C1", userId: "book", eventId: "revoked" }, deps);
   expect(api.complete).not.toHaveBeenCalled();
   deps.currentPolicy = async () => policy;
-  await handleMessengerAction(action, { groupId: "C1", userId: "book" }, deps);
+  expect(await handleMessengerAction(
+    action,
+    { groupId: "C1", userId: "book", eventId: "authorized" },
+    deps,
+  )).toMatchObject({ kind: "overview", overview: { done: 1 } });
   expect(api.complete).toHaveBeenCalledTimes(1);
 });
 it("reports a confirmed save even when overview refresh fails", async () => {

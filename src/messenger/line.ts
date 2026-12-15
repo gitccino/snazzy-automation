@@ -74,7 +74,7 @@ export async function prepareMessengerReply(
     const run = () =>
       handleMessengerAction(
         action,
-        { groupId: event.source.groupId, userId: event.source.userId },
+        { groupId: event.source.groupId, userId: event.source.userId, eventId: event.webhookEventId },
         deps,
       );
     result = action.kind === "quote" ? await runPrewrite(run) : await run();

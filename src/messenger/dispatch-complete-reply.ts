@@ -80,8 +80,11 @@ export async function replyDispatchComplete(
 
   const repo = createLineReplyRepository(env.DB, deps.clock);
   const messages = renderCommandReply(response, deps.publicBaseUrl);
-  // Dispatch versions fence repeated job updates. The reply row owns the one LINE send.
   if (signal.aborted || Date.now() >= deadline) return;
+  if (messages.length === 0) {
+    await repo.abandonPrepared(event.webhookEventId);
+    return;
+  }
   if (!await repo.beginStandaloneReply({ ...identity, messages })) return;
   const line = createLineClient({ channelAccessToken: env.LINE_CHANNEL_ACCESS_TOKEN, fetch: fetchForLineCommand });
   let receipt: { requestId: string | null };
