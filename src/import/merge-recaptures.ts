@@ -1,5 +1,8 @@
 import { z } from "zod";
 import type { Fetcher } from "../env";
+import { productFieldFetch, productFieldMapSchema } from "../shared/product-field-map";
+
+const productImagesField = "Product Images";
 
 const AttachmentSchema = z.object({
   id: z.string().min(1),
@@ -9,7 +12,7 @@ const AttachmentSchema = z.object({
 const AttachmentIdentitySchema = AttachmentSchema.omit({ url: true });
 const ProductSchema = z.object({
   id: z.string().min(1),
-  fields: z.object({ "Product Images": z.array(AttachmentSchema).default([]) }),
+  fields: z.object({ [productImagesField]: z.array(AttachmentSchema).default([]) }),
 });
 const RecaptureSchema = z.object({
   id: z.string().min(1),
@@ -46,9 +49,10 @@ const ConfigSchema = z.object({
   AIRTABLE_TOKEN: z.string().trim().min(1),
   AIRTABLE_PRODUCTS_TABLE_ID: z.string().trim().min(1),
   AIRTABLE_RECAPTURES_TABLE_ID: z.string().trim().min(1),
+  AIRTABLE_PRODUCT_FIELD_MAP: productFieldMapSchema.optional(),
 });
 
-export type MergeRecaptureEnv = z.infer<typeof ConfigSchema>;
+export type MergeRecaptureEnv = z.input<typeof ConfigSchema>;
 type Attachment = z.infer<typeof AttachmentSchema>;
 type MergePlan = z.infer<typeof MergePlanSchema>;
 type Recapture = z.infer<typeof RecaptureSchema>;
@@ -151,13 +155,17 @@ export async function runMergeRecapture(options: {
 }): Promise<MergeRecaptureSummary> {
   const parsedConfig = ConfigSchema.safeParse(options.env);
   if (!parsedConfig.success) {
-    throw new Error(`Set required merge environment variables: ${parsedConfig.error.issues.map((issue) => issue.path.join(".")).join(", ")}`);
+    throw new Error(`Invalid merge configuration: ${parsedConfig.error.issues.map((issue) => issue.path.join(".")).join(", ")}`);
   }
   const config = parsedConfig.data;
   if (config.AIRTABLE_PRODUCTS_TABLE_ID === config.AIRTABLE_RECAPTURES_TABLE_ID) {
     throw new Error("Products and Product Recaptures must be different tables");
   }
-  const fetcher = options.fetch ?? fetch;
+  const fetcher = productFieldFetch(options.fetch ?? fetch, {
+    airtableBaseId: config.AIRTABLE_BASE_ID,
+    airtableProductsTableId: config.AIRTABLE_PRODUCTS_TABLE_ID,
+    airtableProductFieldMap: config.AIRTABLE_PRODUCT_FIELD_MAP,
+  });
   const headers = { Authorization: `Bearer ${config.AIRTABLE_TOKEN}`, "content-type": "application/json" };
   const base = `https://api.airtable.com/v0/${encodeURIComponent(config.AIRTABLE_BASE_ID)}`;
   const productsUrl = `${base}/${encodeURIComponent(config.AIRTABLE_PRODUCTS_TABLE_ID)}`;
@@ -246,7 +254,7 @@ export async function runMergeRecapture(options: {
         plan = {
           version: 1,
           productRecordId: productId,
-          baseline: product.fields["Product Images"].map(identity),
+          baseline: product.fields[productImagesField].map(identity),
           sources: fields["Recapture Images"].map(identity),
         };
         assertPlanMatches(plan, recapture, productId);
@@ -262,16 +270,16 @@ export async function runMergeRecapture(options: {
       assertPlanMatches(plan, recapture, productId);
       product = await request(productUrl, ProductSchema);
       if (product.id !== productId) throw new Error("Airtable returned a different product record");
-      const desired = desiredAttachments(plan, product.fields["Product Images"], recapture.fields["Recapture Images"]);
-      if (!matchesDesired(product.fields["Product Images"], desired)) {
+      const desired = desiredAttachments(plan, product.fields[productImagesField], recapture.fields["Recapture Images"]);
+      if (!matchesDesired(product.fields[productImagesField], desired)) {
         await request(productUrl, z.unknown(), {
-          "Product Images": desired.map((attachment) => attachment.kind === "existing"
+          [productImagesField]: desired.map((attachment) => attachment.kind === "existing"
             ? { id: attachment.id }
             : { url: attachment.url, filename: attachment.filename }),
         });
       }
       const verified = await request(productUrl, ProductSchema);
-      if (verified.id !== productId || !matchesDesired(verified.fields["Product Images"], desired)) {
+      if (verified.id !== productId || !matchesDesired(verified.fields[productImagesField], desired)) {
         throw new Error("Product attachment read-back did not match the merge plan; merge remains pending");
       }
       const finalRecapture = await readRecapture(recordId);
