@@ -98,6 +98,7 @@
       "vars": {
         "CONFIGURATION_MODE": "d1",
         "ENVIRONMENT": "production",
+        "AIRTABLE_RECAPTURES_TABLE_ID": "tblric8OcIvqAONsu",
         "PUBLIC_BASE_URL": "https://snazzy-automation-production.snazzybrandnamedev.workers.dev",
         "GOOGLE_OAUTH_CLIENT_ID": "235458426284-5d40epfpei5f29u8svlcfi8e3qvqsedk.apps.googleusercontent.com"
       },
