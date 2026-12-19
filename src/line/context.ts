@@ -142,7 +142,8 @@ async function download(env: Env, row: Stored, now: number) {
     `https://api-data.line.me/v2/bot/message/${encodeURIComponent(row.message_id)}/content`,
     {
       headers: { Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` },
-      redirect: "error",
+      // Reject redirects below without forwarding the channel token.
+      redirect: "manual",
     },
   );
   if (response.status !== 200 || !response.body) {

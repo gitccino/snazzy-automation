@@ -124,7 +124,7 @@ it("captures a signed batch once, preserving private bytes and queue triggers be
   expect(fetchImage).toHaveBeenCalledTimes(6);
   expect(fetchImage).toHaveBeenCalledWith(
     "https://api-data.line.me/v2/bot/message/0/content",
-    expect.anything(),
+    expect.objectContaining({ redirect: "manual" }),
   );
   const rows = await readLineContext(env.DB, group);
   expect(rows).toHaveLength(7);
