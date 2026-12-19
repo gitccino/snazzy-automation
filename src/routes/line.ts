@@ -1,3 +1,4 @@
+import { captureLineContext } from "../line/context";
 import { isDispatchComplete, reserveDispatchComplete, replyDispatchComplete } from "../messenger/dispatch-complete-reply";
 import { createDispatchStore } from "../messenger/dispatch-store";
 import { isDirectMessengerQuote, replyMessengerQuote } from "../messenger/quote-reply";
@@ -94,11 +95,11 @@ export async function handleLineRoute(
       headers: { "Retry-After": "60" },
     });
 
+  let payload: unknown;
   let events: LineIngressEvent[];
   try {
-    events = parseLineIngressEvents(
-      JSON.parse(new TextDecoder().decode(rawBody)) as unknown,
-    );
+    payload = JSON.parse(new TextDecoder().decode(rawBody));
+    events = parseLineIngressEvents(payload);
   } catch {
     return new Response("invalid payload", { status: 400 });
   }
@@ -113,6 +114,7 @@ export async function handleLineRoute(
   try {
     const context = await captureOperationContext(env, null);
     const config = context.settings.config;
+    await captureLineContext(env, payload, config.lineAllowedGroupIds, ctx);
     const accepted = events.filter((event) =>
       config.lineAllowedGroupIds.includes(event.source.groupId),
     );

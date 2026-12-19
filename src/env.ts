@@ -6,6 +6,7 @@ export type Fetcher = typeof fetch;
 
 export interface Env {
   DB: D1Database;
+  LINE_CONTEXT_BUCKET: R2Bucket;
   IMAGES_BUCKET: R2Bucket;
   IMAGES: ImagesBinding;
   LINE_COMMAND_WORKFLOW: Workflow<{

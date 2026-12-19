@@ -1,3 +1,4 @@
+import { maintainLineContext } from "./line/context";
 import type { Env } from "./env";
 import type { LineClient } from "./line/client";
 import { getMonthlyUsage, getUsageTotal } from "./db/usage-repository";
@@ -24,9 +25,9 @@ export async function runBudgetAlarmCheck(
   };
 }
 export async function handleScheduled(
-  _env: Env,
-  _cron: string,
-  _clock: Clock = { now: () => new Date() },
+  env: Env,
+  cron: string,
+  clock: Clock = { now: () => new Date() },
 ): Promise<void> {
-  // Cron delivery can continue briefly after trigger removal; manual-only releases ignore it.
+  if (cron === "* * * * *") await maintainLineContext(env, clock.now().getTime());
 }
