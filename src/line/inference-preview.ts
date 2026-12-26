@@ -50,7 +50,7 @@ function validatedWording(question: Clarification) {
   if (clarificationWording[question.kind].test(sentence)) return wording;
 }
 const envelope = z.strictObject({ actions: z.array(z.unknown()).max(10), question: z.unknown().refine(value => value !== undefined) });
-const candidate = z.object({ intent: knownIntent });
+const candidate = z.object({ intent: knownIntent, sourceRefs: sourceRefs.optional().catch(undefined) });
 const unsupported = z.enum(["revert", "upload", "docs", "help", "testsearch", "testsoldout", "testreport", "testupload", "testdocs"]);
 
 export type InferenceSource = { alias: string; messageId: string; text?: string };
@@ -58,7 +58,6 @@ export type PreviewAction = z.infer<(typeof actions)[keyof typeof actions]> & { 
 export type InferencePreview = { actions: PreviewAction[]; sourceIds: string[]; text: string };
 
 const labels = { productId: "รหัสสินค้า", price: "ราคาขาย", status: "สถานะที่ต้องการ", schedule: "เวลาส่งแมส", method: "วิธีจัดส่ง" } as const;
-const release = /ปลด|ยกเลิก|เลิกจอง|คืนสถานะ|กลับเข้า/i;
 const explicitSale = /ขายแล้ว|ลงขาย|ขายได้|ขายไปแล้ว|(?:ตัวนี้|A-?\d+)\s*ขาย\s*\d/i;
 export const explicitCorrection = /(?:ราคา(?:เมื่อกี้|เดิม)?ผิด|(?:แก้|เปลี่ยน)ราคา|ราคาที่ถูก|ขอแก้)/i;
 export const hypothetical = /ถ้า|สมมติ|หรือไม่|ได้ไหม|ได้มั้ย|ได้หรือเปล่า|\?/;
@@ -74,14 +73,34 @@ const intentText = {
   delivery: /ส่ง|จัดส่ง|EMS|J&T/i,
   pickup: /รับเอง|รับสินค้าเอง|มารับ|นัดรับ/,
 } satisfies Record<keyof typeof actions, RegExp>;
-const negative = /(?:ไม่(?:ต้อง|ได้)?|อย่า|ห้าม|ยังไม่(?:ได้|ต้อง)?)\s*(?:(?:เพิ่ง|พึ่ง|ให้|ต้อง|ช่วย)\s*)*/;
-const negatedIntents: Partial<Record<keyof typeof actions, RegExp>> = {
-  reserve: new RegExp(`${negative.source}(?:ลง|ปลด|ยกเลิก)?\\s*จอง`),
-  soldout: new RegExp(`${negative.source}(?:ลง|บันทึก)?\\s*ขาย`),
+const releasePrefix = /(?:ปลด|ยกเลิก|เลิก|คืนสถานะ|กลับเข้า)[ \t]*(?:(?:การ|สถานะ|จาก)[ \t]*)?/;
+const releaseText = {
+  reserve: new RegExp(`${releasePrefix.source}จอง`),
+  trade: new RegExp(`${releasePrefix.source}(?:เทรด|แลก)`),
+  rent: new RegExp(`${releasePrefix.source}เช่า`),
 };
+const negative = /(?:ไม่(?:ต้อง|ได้)?|อย่า|ห้าม)[ \t]*(?:(?:เพิ่ง|พึ่ง|ให้|ต้อง|ช่วย)[ \t]*)*/;
+const negatedActions = {
+  search: /(?:หา|ค้น|เช็ก|เช็ค|ดู[ \t]*(?:รหัส|สินค้า|ข้อมูล))/,
+  "mess-overview": /(?:ดู[ \t]*)?(?:คิว|รายการ|ตาราง)[ \t]*(?:แมส|messenger)|ดู[ \t]*(?:แมส|messenger)(?:[ \t]*(?:คิว|รายการ|ตาราง))?/,
+  report: /(?:(?:ขอ|ดู|ทำ|ส่ง|เปิด)[ \t]*)?(?:รายงาน|ยอดขาย|สรุปยอด(?:ขาย)?)/,
+  soldout: /(?:(?:ลง|บันทึก)[ \t]*)?ขาย/,
+  reserve: new RegExp(`${releaseText.reserve.source}|(?:ลง[ \\t]*)?จอง`),
+  trade: new RegExp(`${releaseText.trade.source}|(?:ลง[ \\t]*)?(?:เทรด|แลก)`),
+  rent: new RegExp(`${releaseText.rent.source}|(?:ลง[ \\t]*)?เช่า`),
+  mess: /(?:(?:ลง|จัดส่ง|ส่ง|จัด|เรียก)[ \t]*)?(?:แมส|messenger)/,
+  delivery: /(?:จัดส่ง|ส่ง)(?![ \t]*(?:แมส|messenger|รายงาน))|EMS|J[ \t]*&[ \t]*T/,
+  pickup: /รับ(?:สินค้า)?เอง|มารับ|นัดรับ/,
+} satisfies Record<keyof typeof actions, RegExp>;
+const negatedPhrase = (action: string, flags: string) => new RegExp(`${negative.source}(?:${action})`, flags);
+const negatedIntents = Object.fromEntries(knownIntent.options.map(intent =>
+  [intent, negatedPhrase(negatedActions[intent].source, "i")],
+));
+const negatedPhrases = negatedPhrase(Object.values(negatedActions).map(pattern => pattern.source).join("|"), "gi");
 
 function statesIntent(intent: keyof typeof actions, text: string) {
-  return intentText[intent].test(text) && !hypothetical.test(text) && !negatedIntents[intent]?.test(text);
+  return !negatedIntents[intent]!.test(text) && !hypothetical.test(text)
+    && intentText[intent].test(text.replace(negatedPhrases, " "));
 }
 
 export function explicitSaleRequested(text: string) {
@@ -156,7 +175,7 @@ function validateAction(action: z.infer<(typeof actions)[keyof typeof actions]>,
     case "reserve":
     case "trade":
     case "rent":
-      if (!action.inputs.status || (action.inputs.status === "release" && !texts.some(text => release.test(text)))) missing.push(labels.status);
+      if (!action.inputs.status || (action.inputs.status === "release" && !texts.some(text => releaseText[action.intent].test(text)))) missing.push(labels.status);
       break;
     case "mess": {
       const time = action.inputs.schedule;
@@ -209,10 +228,12 @@ export function validateInference(value: unknown, sources: readonly InferenceSou
     return found.length === refs.length && new Set(refs).size === refs.length ? found : null;
   };
   for (const item of parsed.data.actions) {
-    const label = candidate.safeParse(item).data?.intent;
-    if (label && negatedIntents[label]?.test(primaryText)) continue;
+    const proposal = candidate.safeParse(item).data;
+    const label = proposal?.intent;
+    const evidence = proposal?.sourceRefs ? resolve(proposal.sourceRefs) : null;
+    if (label && (negatedIntents[label]!.test(primaryText)
+      || (primary === undefined && evidence?.some(source => negatedIntents[label]!.test(source.text ?? ""))))) continue;
     const action = label ? actions[label].safeParse(item).data : undefined;
-    const evidence = action && resolve(action.sourceRefs);
     if (!action || !evidence || (primary && !action.sourceRefs.includes(primary.alias))) {
       const manual = label ?? (typeof item === "object" && item !== null && "intent" in item ? unsupported.safeParse(item.intent).data : undefined);
       const guidance = label === "mess" && !action ? "กรุณาระบุรหัสสินค้าและเวลาส่งแมสใหม่ค่ะ" : "กรุณาระบุข้อมูลใหม่";
@@ -220,7 +241,6 @@ export function validateInference(value: unknown, sources: readonly InferenceSou
       continue;
     }
     const texts = evidence.flatMap(source => source.text ?? []);
-    if (primary === undefined && texts.some(text => negatedIntents[action.intent]?.test(text))) continue;
     if ((primary !== undefined && !statesIntent(action.intent, primaryText))
       || !texts.some(text => statesIntent(action.intent, text))) {
       lines.push(`ต้องการใช้ /${action.intent} จริงไหมคะ?`);
@@ -228,8 +248,9 @@ export function validateInference(value: unknown, sources: readonly InferenceSou
     }
     evidence.forEach(source => sourceIds.add(source.messageId));
     const missing = validateAction(action, texts, today);
-    if (primaryText && "status" in action.inputs && action.inputs.status && !missing.includes(labels.status)
-      && (release.test(primaryText) !== (action.inputs.status === "release") || /(?:ไม่|อย่า)\s*(?:ปลด|ยกเลิก)/.test(primaryText))) missing.push(labels.status);
+    if (primaryText && (action.intent === "reserve" || action.intent === "trade" || action.intent === "rent")
+      && action.inputs.status && !missing.includes(labels.status)
+      && releaseText[action.intent].test(primaryText) !== (action.inputs.status === "release")) missing.push(labels.status);
     const anchoredProducts = primaryText ? mentionedProducts(primaryText) : [];
     if (anchoredProducts.length && "productId" in action.inputs && action.inputs.productId
       && !anchoredProducts.includes(action.inputs.productId) && !missing.includes(labels.productId)) missing.push(labels.productId);
@@ -250,8 +271,8 @@ export function validateInference(value: unknown, sources: readonly InferenceSou
       lines.push((canUseWording && validatedWording(question)) || "ต้องการให้ช่วยทำรายการอะไรคะ?");
     } else if (canUseWording && (primary ? [primary] : evidence).some(source => {
       const text = source.text ?? "";
-      return mentionedProducts(text).includes(question.productId) && !negatedIntents.soldout?.test(text)
-        && (question.kind !== "sale-or-reserve" || !negatedIntents.reserve?.test(text));
+      return mentionedProducts(text).includes(question.productId) && !negatedIntents.soldout!.test(text)
+        && (question.kind !== "sale-or-reserve" || !negatedIntents.reserve!.test(text));
     })) {
       evidence.forEach(source => sourceIds.add(source.messageId));
       const fallback = question.kind === "sale-or-reserve" ? `ต้องการลงขายหรือลงจอง ${question.productId} คะ?`

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { inferenceUnavailable, noRecording, validateInference } from "../../src/line/inference-preview";
+import { inferenceFailureFor, inferenceUnavailable, noRecording, validateInference } from "../../src/line/inference-preview";
 
 const timestamp = Date.parse("2026-12-26T19:00:00+07:00");
 const action = (intent: string, inputs: object, sourceRefs = ["s1"]) => ({ intent, inputs, sourceRefs });
@@ -91,6 +91,83 @@ it.each([
   ]);
   expect(result.actions.map(item => item.intent)).toEqual(["search"]);
   expect(result.text).not.toContain(`/${intent}`);
+});
+
+it.each([
+  ["search", "ไม่ต้องค้นหา A1234", { productId: "A1234" }],
+  ["mess-overview", "อย่าดูคิวแมส", {}],
+  ["mess-overview", "ไม่ต้องดูแมส", {}],
+  ["report", "ห้ามสรุปยอดขาย", {}],
+  ["report", "ไม่ต้องส่งรายงาน", {}],
+  ["soldout", "A1234 ยังไม่ได้ขาย 15900", { productId: "A1234", price: 15900 }],
+  ["reserve", "ไม่ต้องจอง A1234", { productId: "A1234", status: "set" }],
+  ["reserve", "อย่าเพิ่งปลดจอง A1234", { productId: "A1234", status: "release" }],
+  ["trade", "ห้ามเทรด A1234", { productId: "A1234", status: "set" }],
+  ["rent", "ไม่ต้องเช่า A1234", { productId: "A1234", status: "set" }],
+  ["rent", "ห้ามยกเลิกการเช่า A1234", { productId: "A1234", status: "release" }],
+  ["mess", "ไม่ต้องลงแมส A1234 ตอนนี้", { productId: "A1234", schedule: { mode: "immediate" } }],
+  ["mess", "ไม่ต้องส่งแมส A1234 พรุ่งนี้บ่ายสอง", { productId: "A1234", schedule: { mode: "scheduled", day: "tomorrow", time: "14:00" } }],
+  ["delivery", "อย่าเพิ่งส่ง EMS A1234", { productId: "A1234", method: "ems" }],
+  ["pickup", "ไม่รับเอง A1234", { productId: "A1234" }],
+] as const)("withholds /%s and its manual suggestion for %s", (intent, text, inputs) => {
+  const primary = { alias: "s1", messageId: "source-1", text };
+  const proposals = [
+    action(intent, inputs),
+    action(intent, { ...inputs, unexpected: true }),
+  ];
+  const value = { actions: proposals, question: null };
+  for (const anchor of [primary, undefined]) {
+    const result = validateInference(value, [primary], timestamp, anchor);
+    expect(result.actions).toEqual([]);
+    expect(result.text).not.toContain(`/${intent}`);
+  }
+  expect(inferenceFailureFor(text)).toBe(inferenceUnavailable);
+});
+
+it("keeps a complete sale alongside a prohibited scheduled messenger request", () => {
+  const text = "A1234 ขายแล้ว 15900 ไม่ต้องลงแมสพรุ่งนี้บ่ายสอง";
+  const result = preview(text, [
+    action("mess", { productId: "A1234", schedule: { mode: "scheduled", day: "tomorrow", time: "14:00" } }),
+    action("soldout", { productId: "A1234", price: 15900 }),
+  ]);
+  expect(result.actions).toMatchObject([{ intent: "soldout", missing: [] }]);
+  expect(result.text).toContain("฿15,900");
+  expect(result.text).not.toContain("/mess");
+  expect(inferenceFailureFor(text)).toContain("ใช้ /soldout ด้วยตนเอง");
+});
+
+it("keeps an EMS request alongside a prohibited messenger dispatch", () => {
+  const text = "ไม่ต้องส่งแมส A1234 แต่ส่ง EMS A1234";
+  const result = preview(text, [
+    action("mess", { productId: "A1234" }),
+    action("delivery", { productId: "A1234", method: "ems" }),
+  ]);
+  expect(result.actions).toMatchObject([{ intent: "delivery", missing: [] }]);
+  expect(result.text).not.toContain("/mess");
+  expect(inferenceFailureFor(text)).toContain("ใช้ /delivery ด้วยตนเอง");
+});
+
+it.each([
+  ["reserve", "ปลดจอง A1234"],
+  ["rent", "ยกเลิกการเช่า A1234"],
+  ["trade", "ปลดเทรด A1234"],
+] as const)("previews explicit /%s release alongside a prohibited courier request", (intent, text) => {
+  const primary = { alias: "s1", messageId: "source-1", text: `${text} ไม่ต้องส่ง EMS` };
+  const result = validateInference({
+    actions: [action(intent, { productId: "A1234", status: "release" })],
+    question: null,
+  }, [primary], timestamp, primary);
+  expect(result.actions).toMatchObject([{ intent, inputs: { status: "release" }, missing: [] }]);
+  expect(result.text).toContain("· In");
+});
+
+it("keeps a rental set request alongside a prohibited reservation release", () => {
+  const primary = { alias: "s1", messageId: "source-1", text: "A1234 อย่าปลดจอง แต่ลงเช่า" };
+  const result = validateInference({
+    actions: [action("rent", { productId: "A1234", status: "set" })],
+    question: null,
+  }, [primary], timestamp, primary);
+  expect(result.actions).toMatchObject([{ intent: "rent", inputs: { status: "set" }, missing: [] }]);
 });
 
 it.each([
