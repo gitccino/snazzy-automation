@@ -112,6 +112,14 @@ function stripMentions(message: RetainedLineMessage) {
     && offset >= range.index && offset < range.index + range.length) ? " " : char).join("").trim();
 }
 
+function singleSaleProduct(text: string) {
+  const products = mentionedProducts(text);
+  return products.length === 1 && explicitSaleRequested(text)
+    && !/ถ้า|สมมติ|แมส|ส่ง|จอง|เช่า|เทรด|แลก|รับเอง|[?]/.test(text)
+    ? products[0]!
+    : null;
+}
+
 export async function prepareLineInference(env: Env, ref: Reference): Promise<PrivateLineReply | undefined> {
   const now = Date.now();
   if (ref.timestamp > now || now - ref.timestamp > minute) return;
@@ -127,33 +135,34 @@ export async function prepareLineInference(env: Env, ref: Reference): Promise<Pr
   if (!tagged && !current.quotedMessageId) return;
   const directQuote = current.quotedMessageId ? await getMessage(env, ref.groupId, current.quotedMessageId, now) : null;
   const link = directQuote ? previewLink.safeParse(JSON.parse(directQuote.payload)).data : undefined;
-  const originalId = link?.originalId ?? (!tagged ? current.quotedMessageId! : current.id);
-  const originalRow = originalId === current.id ? stored : await getMessage(env, ref.groupId, originalId, now);
-  const original = originalRow ? JSON.parse(originalRow.payload) as RetainedLineMessage : undefined;
-  if (!original?.userId || !config.staff.has(original.userId) || original.type !== "text"
-    || original.text?.trimStart().startsWith("/") || (originalId !== current.id && !selfMention(original))) return;
+  const quotedRow = link ? await getMessage(env, ref.groupId, link.originalId, now) : directQuote;
+  const quoted = quotedRow ? JSON.parse(quotedRow.payload) as RetainedLineMessage : undefined;
+  const quotedSale = quoted?.userId && config.staff.has(quoted.userId) && quoted.type === "text" && quoted.id !== current.id
+    && !quoted.text?.trimStart().startsWith("/") && selfMention(quoted)
+    ? singleSaleProduct(stripMentions(quoted))
+    : null;
   const request = stripMentions(current);
-  const followup = originalId !== current.id;
-  const product = mentionedProducts(original.text ?? "");
   const productInReply = mentionedProducts(request);
-  const singleSale = product.length === 1 && explicitSaleRequested(original.text ?? "")
-    && !/ถ้า|สมมติ|แมส|ส่ง|จอง|เช่า|เทรด|แลก|รับเอง|[?]/.test(original.text ?? "");
-  const correction = followup && singleSale && explicitCorrection.test(request) && explicitSaleRequested(request)
-    && (!productInReply.length || (productInReply.length === 1 && productInReply[0] === product[0]));
-  const competingPrice = followup && singleSale && /^\s*\d[\d,]*(?:\s*บาท)?\s*$/.test(request);
-  if (followup && !correction && !competingPrice) return;
+  const sameProduct = !productInReply.length || (productInReply.length === 1 && productInReply[0] === quotedSale);
+  const correction = !!quotedSale && explicitCorrection.test(request) && explicitSaleRequested(request) && sameProduct;
+  const competingPrice = !!quotedSale && /^\s*\d[\d,]*(?:\s*บาท)?\s*$/.test(request);
+  const followup = correction || competingPrice;
+  if (!followup && !tagged) return;
+  const original = followup ? quoted! : current;
+  const originalId = original.id;
+  const saleProduct = followup ? quotedSale : singleSaleProduct(request);
   if (!await claim(env, ref, now)) return;
 
   const valid = (ids: string[]) => draftSourcesValid(env.DB, ref.groupId, ids);
-  const required = [current.id, original.id, ...(link ? [current.quotedMessageId!, ...link.sourceIds] : [])];
+  const required = [current.id, originalId, ...(followup && link ? [current.quotedMessageId!, ...link.sourceIds] : [])];
   let sourceIds = [...new Set(required)];
   let text = inferenceUnavailable;
   let canLink = false;
   try {
     if (competingPrice) {
-      text = `ราคาไหนคือราคาขายที่ถูกต้องของ ${product[0]} ค่ะ\n${noRecording}`;
+      text = `ราคาไหนคือราคาขายที่ถูกต้องของ ${saleProduct} ค่ะ\n${noRecording}`;
     } else {
-      const ids = [...new Set([link ? undefined : current.quotedMessageId, original.quotedMessageId].filter((id): id is string => !!id))];
+      const ids = [...new Set([link ? undefined : current.quotedMessageId, followup ? original.quotedMessageId : undefined].filter((id): id is string => !!id))];
       const rows = (await Promise.all((ids.length ? ids : [undefined]).map(id => readLineContext(env.DB, ref.groupId, id, now, current.timestamp)))).flat();
       const selected = [...new Map([...rows, current].map(item => [item.id, item])).values()]
         .filter(item => !!item.userId && config.staff.has(item.userId));
@@ -167,15 +176,15 @@ export async function prepareLineInference(env: Env, ref: Reference): Promise<Pr
         const block = await imageBlock(env, item.imageKey).catch(() => null);
         if (block) images.set(item.id, block);
       }
-      const speakers = new Map([[original.userId, "requester"]]);
+      const speakers = new Map([[original.userId!, "requester"]]);
       const sources = selected.filter(item => (item.type === "text" && (item.id === current.id || !!item.text)) || images.has(item.id))
         .map((item, index) => {
           const alias = `s${index + 1}`;
           if (item.userId && !speakers.has(item.userId)) speakers.set(item.userId, `staff${speakers.size}`);
-          return { alias, messageId: item.id, speaker: speakers.get(item.userId!), current: item.id === current.id, quoted: ids.includes(item.id), text: item.type === "text" ? stripMentions(item).slice(0, 2000) : undefined };
+          return { alias, messageId: item.id, speaker: speakers.get(item.userId!), current: item.id === current.id, quoted: ids.includes(item.id) || (correction && item.id === originalId), text: item.type === "text" ? stripMentions(item).slice(0, 2000) : undefined };
         });
-      if (correction && !sources.some(source => source.messageId === original.id)) {
-        sources.push({ alias: `s${sources.length + 1}`, messageId: original.id, speaker: "requester", current: false, quoted: true, text: stripMentions(original).slice(0, 2000) });
+      if (correction && !sources.some(source => source.messageId === originalId)) {
+        sources.push({ alias: `s${sources.length + 1}`, messageId: originalId, speaker: "requester", current: false, quoted: true, text: stripMentions(original).slice(0, 2000) });
       }
       const sourceAliases = new Map(sources.map(source => [source.messageId, source.alias]));
       const messages = sources.map(({ messageId, ...source }) => ({ ...source, hasImage: images.has(messageId) }));
@@ -195,17 +204,17 @@ export async function prepareLineInference(env: Env, ref: Reference): Promise<Pr
       if (correction) {
         const result = z.strictObject({ actions: z.tuple([z.object({ intent: z.literal("soldout") }).passthrough()]), question: z.null() }).safeParse(value);
         if (!result.success) value = null;
-        const originalSource = sources.find(source => source.messageId === original.id);
-        if (originalSource) originalSource.text = product[0];
+        const originalSource = sources.find(source => source.messageId === originalId);
+        if (originalSource) originalSource.text = saleProduct!;
       }
-      const evidence = correction ? sources.filter(source => source.messageId === current.id || source.messageId === original.id) : sources;
+      const evidence = correction ? sources.filter(source => source.messageId === current.id || source.messageId === originalId) : sources;
       const preview = validateInference(value, evidence, ref.timestamp, primary ?? null);
       if (preview.text !== inferenceUnavailable) text = preview.text;
       if (correction && (preview.actions.length !== 1 || preview.actions[0]?.intent !== "soldout"
-        || preview.actions[0].inputs.productId !== product[0] || preview.actions[0].missing.length)) {
-        text = `ขอราคาขายที่ถูกต้องของ ${product[0]} อีกครั้งค่ะ\n${noRecording}`;
+        || preview.actions[0].inputs.productId !== saleProduct || preview.actions[0].missing.length)) {
+        text = `ขอราคาขายที่ถูกต้องของ ${saleProduct} อีกครั้งค่ะ\n${noRecording}`;
       }
-      canLink = singleSale && !followup && preview.actions.length === 1 && preview.actions[0]?.intent === "soldout" && preview.actions[0].inputs.productId === product[0];
+      canLink = !!saleProduct && !followup && preview.actions.length === 1 && preview.actions[0]?.intent === "soldout" && preview.actions[0].inputs.productId === saleProduct;
     }
   } catch {
     // The Worker fallback is safe to show only while its source remains available.

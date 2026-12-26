@@ -30,7 +30,7 @@ const modelContext = (body: ModelRequest): ModelContext => JSON.parse(body.messa
 const proposal = (intent: string, inputs: object, sourceRefs: string[]) => ({ intent, inputs, sourceRefs });
 const sale = (context: ModelContext, price: number) => proposal("soldout", { productId: "A1234", price }, context.messages.filter(message => message.current || context.correction && message.speaker === "requester" && message.text?.includes("15900")).map(message => message.alias));
 
-function setup(overrides: Partial<Env> = {}) {
+function setup(overrides: Partial<Env> = {}, imageBodies: Record<string, Uint8Array> = {}) {
   const createBatch = vi.fn<Env["LINE_COMMAND_WORKFLOW"]["createBatch"]>().mockResolvedValue([]);
   const base = createTestEnv();
   const env: Env = {
@@ -50,7 +50,8 @@ function setup(overrides: Partial<Env> = {}) {
     if (url === "https://api.anthropic.com/v1/messages") return anthropic(JSON.parse(String(init.body)));
     if (url.startsWith("https://api-data.line.me/")) {
       const id = url.split("/").at(-2)!;
-      return new Response(id, { headers: { "content-type": "image/jpeg" } });
+      const body = imageBodies[id];
+      return new Response(body ? body.slice().buffer : id, { headers: { "content-type": "image/jpeg" } });
     }
     if (url === "https://api.line.me/v2/bot/message/reply") {
       const reply = JSON.parse(String(init.body));
@@ -371,4 +372,130 @@ it("does not treat a quoted prohibition as an original sale eligible for correct
   expect(h.anthropic).toHaveBeenCalledOnce();
   expect(h.replies).toHaveLength(1);
   expect(h.replies[0]?.messages[0]?.text).not.toContain("/soldout");
+});
+
+it.each([
+  ["original-tagged", true, "original"],
+  ["original-untagged", false, "original"],
+  ["preview-tagged", true, "preview"],
+  ["preview-untagged", false, "preview"],
+] as const)("handles competing price and explicit correction when quoting %s", async (label, tagged, target) => {
+  const h = setup();
+  const origId = `${label}-orig`;
+  const quotedId = target === "preview" ? "bot-1" : origId;
+  const replyMessage = (value: string) => tagged ? tag(value, quotedId) : text(value, { quotedMessageId: quotedId });
+  await h.replay(lineEvent(origId, tag("A1234 ขายแล้ว 15900")));
+  await h.replay(lineEvent(`${label}-bare`, replyMessage("16900"), colleague));
+  expect(h.anthropic).toHaveBeenCalledOnce();
+  expect(h.replies[1]?.messages[0]?.text).toContain("ราคาไหนคือราคาขายที่ถูกต้องของ A-1234");
+  expect(h.replies[1]?.messages[0]?.text).toContain(noRecording);
+  h.anthropic.mockImplementationOnce(body => {
+    const context = modelContext(body);
+    expect(context.correction).toBe(true);
+    expect(context.messages.find(message => message.current)?.speaker).toBe("staff1");
+    expect(context.messages.find(message => message.text?.includes("15900"))?.speaker).toBe("requester");
+    return modelReply({ actions: [sale(context, 16900)], question: null });
+  });
+  await h.replay(lineEvent(`${label}-correct`, replyMessage("ตัวนี้ขาย 16900 นะ ราคาเมื่อกี้ผิด"), colleague));
+  expect(h.anthropic).toHaveBeenCalledTimes(2);
+  expect(h.replies[2]?.messages[0]?.text).toContain("/soldout · A-1234 · ฿16,900");
+  expect(h.replies[2]?.messages[0]?.text).toContain(noRecording);
+  expect(await h.env.DB.prepare("SELECT COUNT(*) AS n FROM line_context WHERE group_id=? AND json_extract(payload,'$.type')='inference-preview'").bind(group).first("n")).toBe(1);
+  const link = await h.env.DB.prepare("SELECT payload FROM line_context WHERE group_id=? AND message_id='bot-1'").bind(group).first<string>("payload");
+  expect(JSON.parse(link!)).toEqual({ type: "inference-preview", originalId: origId, sourceIds: [origId] });
+  expect(await h.env.DB.prepare("SELECT COUNT(*) AS n FROM pending_line_commands").first("n")).toBe(0);
+});
+
+it("keeps unrelated tagged requests independent and enforces group, staff and product boundaries on quoted sales", async () => {
+  const h = setup();
+  await h.replay(lineEvent("quoted-orig", tag("A1234 ขายแล้ว 15900")));
+  h.anthropic.mockImplementationOnce(body => {
+    const context = modelContext(body);
+    expect(context.correction).toBe(false);
+    const current = context.messages.find(message => message.current)!;
+    expect(current.speaker).toBe("requester");
+    expect(context.messages.find(message => message.text?.includes("15900"))?.speaker).toBe("staff1");
+    return modelReply({ actions: [proposal("search", { productId: "A2345" }, [current.alias])], question: null });
+  });
+  await h.replay(lineEvent("new-search", tag("A2345 ค้นหา", "quoted-orig"), colleague));
+  expect(h.replies[1]?.messages[0]?.text).toContain("/search · A-2345");
+  h.anthropic.mockImplementationOnce(body => {
+    const context = modelContext(body);
+    expect(context.correction).toBe(false);
+    const current = context.messages.find(message => message.current)!;
+    expect(current.speaker).toBe("requester");
+    return modelReply({ actions: [proposal("soldout", { productId: "A2345", price: 16900 }, [current.alias])], question: null });
+  });
+  await h.replay(lineEvent("other-product", tag("A2345 ขาย 16900 นะ ราคาเมื่อกี้ผิด", "quoted-orig"), colleague));
+  expect(h.replies[2]?.messages[0]?.text).toContain("/soldout · A-2345 · ฿16,900");
+  expect(h.replies[2]?.messages[0]?.text).not.toContain("A-1234");
+  h.anthropic.mockImplementationOnce(body => {
+    const context = modelContext(body);
+    expect(context.correction).toBe(false);
+    const current = context.messages.find(message => message.current)!;
+    expect(current.speaker).toBe("requester");
+    return modelReply({ actions: [proposal("search", { productId: "A3456" }, [current.alias])], question: null });
+  });
+  await h.replay(lineEvent("new-from-preview", tag("A3456 ค้นหา", "bot-1"), colleague));
+  expect(h.replies[3]?.messages[0]?.text).toContain("/search · A-3456");
+  const now = Date.now();
+  await h.env.DB.prepare("INSERT INTO line_context (group_id,message_id,sent_at,expires_at,payload) VALUES (?,?,?,?,?)")
+    .bind(otherGroup, "other-group-sale", now - 1000, now + hour, JSON.stringify({ id: "other-group-sale", userId: requester, ...tag("A1234 ขายแล้ว 15900") })).run();
+  await h.replay(
+    lineEvent("cross-group", text("ตัวนี้ขาย 16900 นะ ราคาเมื่อกี้ผิด", { quotedMessageId: "other-group-sale" }), colleague),
+    lineEvent("wrong-product-untagged", text("A2345 ขาย 16900 นะ ราคาเมื่อกี้ผิด", { quotedMessageId: "quoted-orig" }), colleague),
+  );
+  expect(h.anthropic).toHaveBeenCalledTimes(4);
+  h.env.LINE_INFERENCE_STAFF_IDS = colleague;
+  await h.replay(lineEvent("revoked-before", text("ตัวนี้ขาย 16900 นะ ราคาเมื่อกี้ผิด", { quotedMessageId: "quoted-orig" }), colleague));
+  expect(h.anthropic).toHaveBeenCalledTimes(4);
+  h.env.LINE_INFERENCE_STAFF_IDS = `${requester},${colleague}`;
+  h.anthropic.mockImplementationOnce(body => {
+    const context = modelContext(body);
+    expect(context.correction).toBe(true);
+    h.env.LINE_INFERENCE_STAFF_IDS = colleague;
+    return modelReply({ actions: [sale(context, 16900)], question: null });
+  });
+  await h.replay(lineEvent("revoked-midflight", tag("ตัวนี้ขาย 16900 นะ ราคาเมื่อกี้ผิด", "quoted-orig"), colleague));
+  expect(h.anthropic).toHaveBeenCalledTimes(5);
+  expect(h.replies).toHaveLength(4);
+});
+
+it("round-trips synthetic binary image bytes with base64 padding in quote-first order under the five-image cap", async () => {
+  const quoteBytes = new Uint8Array([0, 128, 255, 1]);
+  const mine3Bytes = new Uint8Array([0, 128, 255, 1, 2]);
+  const mine2Bytes = new Uint8Array([0, 128, 255, 63, 64, 191]);
+  const mine1Bytes = Uint8Array.from({ length: 8195 }, (_, index) => index & 255);
+  const staff2Bytes = new Uint8Array([255, 128, 0]);
+  const staff1Bytes = new Uint8Array([9, 8, 7]);
+  const h = setup({}, {
+    "older-quote": quoteBytes,
+    "mine-3": mine3Bytes,
+    "mine-2": mine2Bytes,
+    "mine-1": mine1Bytes,
+    "staff-2": staff2Bytes,
+    "staff-1": staff1Bytes,
+  });
+  const now = Date.now();
+  const image = (id: string, time: number, who = requester) => lineEvent(id, { type: "image" }, who, group, time);
+  await h.replay(
+    image("older-quote", now - 3 * hour),
+    image("staff-1", now - 500, colleague),
+    image("mine-1", now - 400),
+    image("mine-2", now - 300),
+    image("mine-3", now - 200),
+    image("staff-2", now - 100, colleague),
+  );
+  await h.replay(lineEvent("ask-bytes", tag("A1234 ขายแล้ว 15900", "older-quote")));
+  expect(h.anthropic).toHaveBeenCalledOnce();
+  const imageBlocks = h.anthropic.mock.calls[0]![0].messages[0].content.filter(block => block.type === "image");
+  expect(imageBlocks).toHaveLength(5);
+  const encoded = imageBlocks.map(block => block.source!.data);
+  expect(encoded[0]!.endsWith("==")).toBe(true);
+  expect(/[^=]=$/.test(encoded[1]!)).toBe(true);
+  expect(encoded[2]!.endsWith("=")).toBe(false);
+  expect(/[^=]=$/.test(encoded[3]!)).toBe(true);
+  expect(encoded[4]!.endsWith("=")).toBe(false);
+  const decoded = encoded.map(data => Uint8Array.from(atob(data), char => char.charCodeAt(0)));
+  expect(decoded).toEqual([quoteBytes, mine3Bytes, mine2Bytes, mine1Bytes, staff2Bytes]);
 });
