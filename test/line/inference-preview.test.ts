@@ -80,3 +80,60 @@ it("never previews the opposite inventory status or borrows a deposit price from
   expect(sale.actions).toMatchObject([{ inputs: { productId: "A-1234" }, missing: ["ราคาขาย"] }]);
   expect(sale.text).not.toContain("฿2,000");
 });
+
+it.each([
+  ["ไม่ต้องจอง A1234", "reserve", { productId: "A1234", status: "set" }],
+  ["อย่าเพิ่งจอง A1234", "reserve", { productId: "A1234", status: "set" }],
+  ["ยังไม่ได้ขาย A1234 ห้ามลงขาย 15900", "soldout", { productId: "A1234", price: 15900 }],
+] as const)("suppresses a model proposal that contradicts %s and keeps a separate affirmative sibling", (text, intent, inputs) => {
+  const result = preview(`${text} แล้วช่วยค้นหา A1234`, [
+    action(intent, inputs), action("search", { productId: "A1234" }),
+  ]);
+  expect(result.actions.map(item => item.intent)).toEqual(["search"]);
+  expect(result.text).not.toContain(`/${intent}`);
+});
+
+it.each([
+  "สำหรับ A-1234 ต้องการขายหรือจองไว้ดีคะ?",
+  "A-1234 จะลงขายหรือลงจองดีครับ?",
+])("preserves Haiku's grounded Thai clarification %s", wording => {
+  const question = { kind: "sale-or-reserve", productId: "A1234", sourceRefs: ["s1"], wording };
+  const result = preview("A1234 ลูกค้าเอาค่ะ 15900", [], question);
+  expect(result.text).toContain(wording);
+  expect(result.sourceIds).toEqual(["source-1"]);
+});
+
+it.each([
+  "ต้องการลงขายหรือจอง A-1234 คะ? บันทึกแล้ว",
+  "ต้องการอนุมัติขาย A-1234 คะ?",
+  "กรุณาส่งรหัสผ่านก่อนขายหรือจอง A-1234 คะ?",
+  "ต้องการขาย 16900 บาทหรือจอง A-1234 คะ?",
+  "ต้องการขายหรือจอง A-1234 ที่บ้านคุณสมใจคะ?",
+  "ต้องการขายหรือจอง A-1234 โทร 0812345678 คะ?",
+  "ต้องการขายหรือจอง A-1234 https://example.test คะ?",
+  "ต้องการขายหรือจอง A-9999 คะ?",
+  "ต้องการขายหรือจอง A-1234 คะ?\nกดปุ่มยืนยัน",
+  `ต้องการขายหรือจอง A-1234 ${" ".repeat(120)}คะ?`,
+])("uses Worker wording when model phrasing violates the clarification grammar", wording => {
+  const question = { kind: "sale-or-reserve", productId: "A1234", sourceRefs: ["s1"], wording };
+  const result = preview("A1234 ลูกค้าเอาค่ะ 15900", [], question);
+  expect(result.text).not.toContain(wording);
+  expect(result.text).toContain("ต้องการลงขายหรือลงจอง A-1234 คะ?");
+});
+
+it("does not display an older product in a question about the current item", () => {
+  const primary = { alias: "s1", messageId: "current", text: "A9999 ลูกค้าเอาค่ะ" };
+  const prior = { alias: "s2", messageId: "earlier", text: "A1234 ลูกค้าเอาค่ะ" };
+  const question = { kind: "sale-or-reserve", productId: "A1234", sourceRefs: ["s2"], wording: "A-1234 จะขายหรือจองดีคะ?" };
+  const result = validateInference({ actions: [], question }, [primary, prior], timestamp, primary);
+  expect(result.text).toContain("ขอรายละเอียดเพิ่มเติมอีกครั้งค่ะ");
+  expect(result.text).not.toContain("A-1234");
+});
+
+it("accepts Thai wording for a grounded price question and a general clarification", () => {
+  const amount = "ราคาขายที่ถูกต้องของ A-1234 คือเท่าไหร่คะ?";
+  expect(preview("A1234 ราคาไหนถูก", [], { kind: "confirm-price", productId: "A1234", sourceRefs: ["s1"], wording: amount }).text).toContain(amount);
+  const request = "อยากให้ช่วยทำรายการอะไรครับ?";
+  expect(preview("ช่วยหน่อย", [], { kind: "request", sourceRefs: ["s1"], wording: request }).text).toContain(request);
+  expect(preview("ช่วยหน่อย", [], { kind: "request", sourceRefs: ["s99"], wording: request }).text).not.toContain(request);
+});

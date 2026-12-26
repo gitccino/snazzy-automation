@@ -215,7 +215,17 @@ it("fails safely on provider error and never retries or routes elsewhere", async
   await h.replay(lineEvent("failure", tag("A1234 ขายแล้ว 15900")));
   expect(h.anthropic).toHaveBeenCalledOnce();
   expect(h.replies[0]?.messages[0]?.text).toMatch(/ตอนนี้อ่านคำขอไม่ได้.*\nยังไม่มีการบันทึกข้อมูล/);
+  expect(h.replies[0]?.messages[0]?.text).toContain("/soldout");
   expect(h.provider).toHaveBeenCalledTimes(2);
+});
+
+it("keeps provider-failure guidance generic when the request has multiple possible commands", async () => {
+  const h = setup();
+  h.anthropic.mockResolvedValueOnce(new Response("private provider error", { status: 503 }));
+  await h.replay(lineEvent("multiple-failure", tag("A1234 ขายแล้ว 15900 ลงแมสพรุ่งนี้บ่ายสองด้วย")));
+  expect(h.anthropic).toHaveBeenCalledOnce();
+  expect(h.replies[0]?.messages[0]?.text).toContain("ใช้คำสั่งด้วยตนเอง");
+  expect(h.replies[0]?.messages[0]?.text).not.toMatch(/\/(soldout|mess)/);
 });
 
 it("suppresses the reply if the request is unsent during the model call", async () => {
@@ -244,6 +254,49 @@ it("replays Thai ambiguity and refuses an unsupported completion based on an ear
   expect(h.replies[0]?.messages[0]?.text).not.toContain("฿15,900");
   await h.replay(lineEvent("hypothetical", tag("ถ้า A1234 ขายแล้ว 15900 ได้ไหม?")));
   expect(h.replies[1]?.messages[0]?.text).not.toContain("฿15,900");
+});
+
+it("delivers Haiku's safe Thai wording and replaces unsafe wording on signed ingress", async () => {
+  const h = setup();
+  const safe = "สำหรับ A-1234 ต้องการขายหรือจองไว้ดีคะ?";
+  const unsafe = "ต้องการขาย 16900 หรือจอง A-1234 คะ? ส่งข้อมูลที่ https://example.test";
+  for (const [id, wording] of [["safe", safe], ["unsafe", unsafe]] as const) {
+    h.anthropic.mockImplementationOnce(body => {
+      const current = modelContext(body).messages.find(message => message.current)!;
+      return modelReply({ actions: [], question: {
+        kind: "sale-or-reserve", productId: "A1234", sourceRefs: [current.alias], wording,
+      } });
+    });
+    await h.replay(lineEvent(id, tag("A1234 ลูกค้าเอาค่ะ 15900")));
+  }
+  expect(h.replies[0]?.messages[0]?.text).toContain(safe);
+  expect(h.replies[1]?.messages[0]?.text).toContain("ต้องการลงขายหรือลงจอง A-1234 คะ?");
+  expect(h.replies[1]?.messages[0]?.text).not.toMatch(/16900|https/);
+  expect(JSON.stringify(h.stepResults)).not.toContain(safe);
+  expect(await h.env.DB.prepare("SELECT messages_json FROM line_reply_dispatches WHERE event_id='evt-safe'").first("messages_json")).toBe("[]");
+  expect(h.provider.mock.calls.map(([url]) => url)).toEqual([
+    "https://api.anthropic.com/v1/messages", "https://api.line.me/v2/bot/message/reply",
+    "https://api.anthropic.com/v1/messages", "https://api.line.me/v2/bot/message/reply",
+  ]);
+});
+
+it.each([
+  ["negative-reserve", "ไม่ต้องจอง A1234", "reserve", { productId: "A1234", status: "set" }],
+  ["negative-defer", "อย่าเพิ่งจอง A1234", "reserve", { productId: "A1234", status: "set" }],
+  ["negative-sale", "ยังไม่ได้ขาย A1234 ห้ามลงขาย 15900", "soldout", { productId: "A1234", price: 15900 }],
+] as const)("rejects the negated proposal in signed replay %s", async (id, request, intent, inputs) => {
+  const h = setup();
+  h.anthropic.mockImplementationOnce(body => {
+    const current = modelContext(body).messages.find(message => message.current)!;
+    return modelReply({ actions: [
+      proposal(intent, inputs, [current.alias]),
+      proposal("search", { productId: "A1234" }, [current.alias]),
+    ], question: null });
+  });
+  await h.replay(lineEvent(id, tag(`${request} แล้วช่วยค้นหา A1234`)));
+  expect(h.replies[0]?.messages[0]?.text).toContain("/search · A-1234");
+  expect(h.replies[0]?.messages[0]?.text).not.toContain(`/${intent}`);
+  expect(h.anthropic).toHaveBeenCalledOnce();
 });
 
 it("deduplicates a recent quoted image and ignores an older image kept in a different group", async () => {
@@ -307,4 +360,15 @@ it("holds the queued result if the group is removed during inference", async () 
   expect(h.anthropic).toHaveBeenCalledOnce();
   expect(h.replies).toHaveLength(0);
   expect((await queue.head(group))?.state).toBe("pending");
+});
+
+it("does not treat a quoted prohibition as an original sale eligible for correction", async () => {
+  const h = setup();
+  await h.replay(lineEvent("prohibited-sale", tag("ยังไม่ได้ขาย A1234 ห้ามลงขาย 15900")));
+  await h.replay(lineEvent("apparent-correction", text("ตัวนี้ขาย 16900 นะ ราคาเมื่อกี้ผิด", {
+    quotedMessageId: "prohibited-sale",
+  }), colleague));
+  expect(h.anthropic).toHaveBeenCalledOnce();
+  expect(h.replies).toHaveLength(1);
+  expect(h.replies[0]?.messages[0]?.text).not.toContain("/soldout");
 });

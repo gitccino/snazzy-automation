@@ -30,10 +30,25 @@ const actions = {
 };
 const knownIntent = z.enum(Object.keys(actions) as [keyof typeof actions, ...(keyof typeof actions)[]]);
 const questionSchema = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: z.literal("sale-or-reserve"), productId, sourceRefs }),
-  z.strictObject({ kind: z.literal("confirm-price"), productId, sourceRefs }),
-  z.strictObject({ kind: z.literal("request") }),
+  z.strictObject({ kind: z.literal("sale-or-reserve"), productId, sourceRefs, wording: z.unknown().optional() }),
+  z.strictObject({ kind: z.literal("confirm-price"), productId, sourceRefs, wording: z.unknown().optional() }),
+  z.strictObject({ kind: z.literal("request"), sourceRefs: sourceRefs.optional(), wording: z.unknown().optional() }),
 ]);
+type Clarification = z.infer<typeof questionSchema>;
+
+const clarificationWording = {
+  "sale-or-reserve": /^(?:(?:สำหรับ|สินค้า)? ?@ ?)?(?:ต้องการ(?:ให้)?|อยาก|จะ|ขอถามว่า|หมายถึง)? ?(?:ลงขาย|ขาย)(?:เลย)? ?หรือ ?(?:ลงจอง|จอง)(?:ไว้)?(?: ?@)?(?: ?ดี)? ?(?:คะ|ครับ|ไหม|หรือเปล่า)\??$/,
+  "confirm-price": /^(?:ขอทราบราคาขาย(?:ที่ถูกต้อง)?ของ ?@ ?(?:ได้ไหม|อีกครั้งได้ไหม)|ราคาขาย(?:ที่ถูกต้อง)?ของ ?@ ?(?:คือ|เป็น)? ?(?:เท่าไหร่|เท่าไร|ราคาไหน)|(?:สำหรับ )?@ ?(?:ขายราคา|ราคาขาย(?:ที่ถูกต้อง)?)(?:คือ)? ?(?:เท่าไหร่|เท่าไร)) ?(?:คะ|ครับ)\??$/,
+  request: /^(?:ขอทราบว่า)? ?(?:ต้องการ|อยาก)ให้(?:ช่วย|บอทช่วย)(?:ทำ)?(?:รายการ|คำสั่ง)?อะไร(?:เพิ่ม)? ?(?:คะ|ครับ)\??$/,
+} satisfies Record<Clarification["kind"], RegExp>;
+
+function validatedWording(question: Clarification) {
+  const wording = question.wording;
+  if (typeof wording !== "string" || wording.length > 120 || /[@\r\n]/.test(wording)) return;
+  const sentence = "productId" in question ? wording.replaceAll(question.productId, "@") : wording;
+  if ("productId" in question && (sentence.indexOf("@") < 0 || sentence.indexOf("@") !== sentence.lastIndexOf("@"))) return;
+  if (clarificationWording[question.kind].test(sentence)) return wording;
+}
 const envelope = z.strictObject({ actions: z.array(z.unknown()).max(10), question: z.unknown().refine(value => value !== undefined) });
 const candidate = z.object({ intent: knownIntent });
 const unsupported = z.enum(["revert", "upload", "docs", "help", "testsearch", "testsoldout", "testreport", "testupload", "testdocs"]);
@@ -44,7 +59,7 @@ export type InferencePreview = { actions: PreviewAction[]; sourceIds: string[]; 
 
 const labels = { productId: "รหัสสินค้า", price: "ราคาขาย", status: "สถานะที่ต้องการ", schedule: "เวลาส่งแมส", method: "วิธีจัดส่ง" } as const;
 const release = /ปลด|ยกเลิก|เลิกจอง|คืนสถานะ|กลับเข้า/i;
-export const explicitSale = /ขายแล้ว|ลงขาย|ขายได้|ขายไปแล้ว|(?:ตัวนี้|A-?\d+)\s*ขาย\s*\d/i;
+const explicitSale = /ขายแล้ว|ลงขาย|ขายได้|ขายไปแล้ว|(?:ตัวนี้|A-?\d+)\s*ขาย\s*\d/i;
 export const explicitCorrection = /(?:ราคา(?:เมื่อกี้|เดิม)?ผิด|(?:แก้|เปลี่ยน)ราคา|ราคาที่ถูก|ขอแก้)/i;
 export const hypothetical = /ถ้า|สมมติ|หรือไม่|ได้ไหม|ได้มั้ย|ได้หรือเปล่า|\?/;
 const intentText = {
@@ -59,6 +74,27 @@ const intentText = {
   delivery: /ส่ง|จัดส่ง|EMS|J&T/i,
   pickup: /รับเอง|รับสินค้าเอง|มารับ|นัดรับ/,
 } satisfies Record<keyof typeof actions, RegExp>;
+const negative = /(?:ไม่(?:ต้อง|ได้)?|อย่า|ห้าม|ยังไม่(?:ได้|ต้อง)?)\s*(?:(?:เพิ่ง|พึ่ง|ให้|ต้อง|ช่วย)\s*)*/;
+const negatedIntents: Partial<Record<keyof typeof actions, RegExp>> = {
+  reserve: new RegExp(`${negative.source}(?:ลง|ปลด|ยกเลิก)?\\s*จอง`),
+  soldout: new RegExp(`${negative.source}(?:ลง|บันทึก)?\\s*ขาย`),
+};
+
+function statesIntent(intent: keyof typeof actions, text: string) {
+  return intentText[intent].test(text) && !hypothetical.test(text) && !negatedIntents[intent]?.test(text);
+}
+
+export function explicitSaleRequested(text: string) {
+  return statesIntent("soldout", text);
+}
+
+export function inferenceFailureFor(text: string) {
+  const matches = knownIntent.options.filter(intent => statesIntent(intent, text));
+  return matches.length === 1
+    ? `ตอนนี้อ่านคำขอไม่ได้ค่ะ กรุณาลองแท็กใหม่หรือใช้ /${matches[0]} ด้วยตนเอง\n${noRecording}`
+    : inferenceUnavailable;
+}
+
 const deposit = /มัดจำ|เงินจอง|ยอดจอง|deposit/i;
 const numeric = (text: string) => Array.from(text.matchAll(/(?<![\d.,+−-])(?:\d{1,3}(?:,\d{3})+|\d+)(?![\d.,])/g), match => Number(match[0].replaceAll(",", "")));
 
@@ -174,6 +210,7 @@ export function validateInference(value: unknown, sources: readonly InferenceSou
   };
   for (const item of parsed.data.actions) {
     const label = candidate.safeParse(item).data?.intent;
+    if (label && negatedIntents[label]?.test(primaryText)) continue;
     const action = label ? actions[label].safeParse(item).data : undefined;
     const evidence = action && resolve(action.sourceRefs);
     if (!action || !evidence || (primary && !action.sourceRefs.includes(primary.alias))) {
@@ -183,8 +220,9 @@ export function validateInference(value: unknown, sources: readonly InferenceSou
       continue;
     }
     const texts = evidence.flatMap(source => source.text ?? []);
-    if ((primary !== undefined && (hypothetical.test(primaryText) || !intentText[action.intent].test(primaryText)))
-      || !texts.some(text => !hypothetical.test(text) && intentText[action.intent].test(text))) {
+    if (primary === undefined && texts.some(text => negatedIntents[action.intent]?.test(text))) continue;
+    if ((primary !== undefined && !statesIntent(action.intent, primaryText))
+      || !texts.some(text => statesIntent(action.intent, text))) {
       lines.push(`ต้องการใช้ /${action.intent} จริงไหมคะ?`);
       continue;
     }
@@ -203,17 +241,24 @@ export function validateInference(value: unknown, sources: readonly InferenceSou
     lines.push(describe(preview, today));
   }
   const question = questionSchema.safeParse(parsed.data.question).data;
-  if (question?.kind === "request") lines.push("ต้องการให้ช่วยทำรายการอะไรคะ?");
-  else if (question) {
-    const evidence = resolve(question.sourceRefs);
-    const primaryProducts = mentionedProducts(primaryText);
-    if (evidence?.some(source => mentionedProducts(source.text ?? "").includes(question.productId))
-      && !hypothetical.test(primaryText) && (!primaryProducts.length || primaryProducts.includes(question.productId))) {
+  if (question) {
+    const evidence = question.sourceRefs && resolve(question.sourceRefs);
+    const anchored = evidence && (primary === undefined || (primary !== null && evidence.some(source => source.alias === primary.alias)));
+    const canUseWording = anchored && !hypothetical.test(primaryText);
+    if (question.kind === "request") {
+      if (canUseWording) evidence.forEach(source => sourceIds.add(source.messageId));
+      lines.push((canUseWording && validatedWording(question)) || "ต้องการให้ช่วยทำรายการอะไรคะ?");
+    } else if (canUseWording && (primary ? [primary] : evidence).some(source => {
+      const text = source.text ?? "";
+      return mentionedProducts(text).includes(question.productId) && !negatedIntents.soldout?.test(text)
+        && (question.kind !== "sale-or-reserve" || !negatedIntents.reserve?.test(text));
+    })) {
       evidence.forEach(source => sourceIds.add(source.messageId));
-      lines.push(question.kind === "sale-or-reserve" ? `ต้องการลงขายหรือลงจอง ${question.productId} คะ?` : `ขอราคาขายที่ถูกต้องของ ${question.productId} อีกครั้งค่ะ`);
+      const fallback = question.kind === "sale-or-reserve" ? `ต้องการลงขายหรือลงจอง ${question.productId} คะ?`
+        : `ขอราคาขายที่ถูกต้องของ ${question.productId} อีกครั้งค่ะ`;
+      lines.push(validatedWording(question) ?? fallback);
     } else lines.push("ขอรายละเอียดเพิ่มเติมอีกครั้งค่ะ");
-  }
-  if (parsed.data.question !== null && !question) lines.push("ขอรายละเอียดเพิ่มเติมอีกครั้งค่ะ");
+  } else if (parsed.data.question !== null) lines.push("ขอรายละเอียดเพิ่มเติมอีกครั้งค่ะ");
   if (!lines.length) lines.push("ยังไม่พบคำขอที่ชัดเจนค่ะ กรุณาระบุสิ่งที่ต้องการ");
   return { actions: accepted, sourceIds: [...sourceIds], text: ["ตัวอย่างคำสั่งที่ตีความได้", ...lines, noRecording].join("\n") };
 }
