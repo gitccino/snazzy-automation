@@ -199,3 +199,22 @@ it("clears first_photo error once photo 1 starts a group", async () => {
   expect(photo1Start.getAttribute("data-error")).toBeNull();
   expect(screen.getByRole("button", { name: "Photo 5, New group start" }).getAttribute("data-error")).toBeNull();
 });
+
+it("sends cancellation only after staff confirm photo release", async () => {
+  stubDialog();
+  const cancellations: unknown[] = [];
+  const view: ManualBatchView = { state: "editing", revision: 2, count: 4, starts: [], groups: null, error: null };
+  vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+    if (init?.method !== "POST") return Response.json(view);
+    cancellations.push(JSON.parse(String(init.body)));
+    return Response.json({ ...view, state: "cancelled", revision: 3, count: 0 });
+  }));
+  render(<ManualUpload id="cancel-batch" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Cancel batch" }));
+  fireEvent.click(screen.getByRole("button", { name: "Keep batch" }));
+  expect(cancellations).toEqual([]);
+  fireEvent.click(screen.getByRole("button", { name: "Cancel batch" }));
+  fireEvent.click(screen.getByRole("button", { name: "Release photos" }));
+  await screen.findByText("Batch cancelled. Send /upload in LINE to scan again.");
+  expect(cancellations).toEqual([{ action: "cancel", revision: 2, confirmed: true }]);
+});

@@ -79,7 +79,7 @@ export interface ImportRepository {
     ordinal: number;
     photos: GroupPhoto[];
   }): Promise<boolean>;
-  upsertPendingGroup(input: { id: string; importRunId: string; ordinal: number; groupHash: string; firstPhotoId: string; lastPhotoId: string; photos?: GroupPhoto[] }): Promise<ProductGroupRow>;
+  upsertPendingGroup(input: { id: string; importRunId: string; ordinal: number; groupHash: string; firstPhotoId: string; lastPhotoId: string; photos?: GroupPhoto[]; manualApply?: { batchId: string; generation: number } }): Promise<ProductGroupRow>;
   claimAirtableCreate(input: { groupId: string; productId: string; baseId: string; tableId: string }): Promise<"acquired" | "existing" | "conflict">;
   setGroupState(id: string, state: ProductGroupState, patch?: Partial<{ productId: string | null; airtableRecordId: string; failureReason: string | null; attemptCount: number }>): Promise<void>;
 }
@@ -470,10 +470,12 @@ export function createImportRepository(db: D1Database, _ids: IdGenerator, clock:
 
     async upsertPendingGroup(input) {
       const now = clock.now().toISOString();
-      await db
+      const written = await db
         .prepare(
           `INSERT INTO product_groups (id, import_run_id, ordinal, group_hash, state, first_photo_id, last_photo_id, attempt_count, created_at, updated_at)
-           VALUES (?, ?, ?, ?, 'pending', ?, ?, 0, ?, ?)
+           SELECT ?, ?, ?, ?, 'pending', ?, ?, 0, ?, ?
+           WHERE ? IS NULL OR EXISTS (SELECT 1 FROM manual_upload_batches
+             WHERE id=? AND import_run_id=? AND state='applying' AND generation=?)
            ON CONFLICT(group_hash) DO UPDATE SET
              import_run_id = CASE WHEN product_groups.state = 'succeeded' THEN product_groups.import_run_id ELSE excluded.import_run_id END,
              ordinal = excluded.ordinal,
@@ -502,8 +504,10 @@ export function createImportRepository(db: D1Database, _ids: IdGenerator, clock:
                THEN NULL ELSE product_groups.failure_reason END,
              updated_at = excluded.updated_at`,
         )
-        .bind(input.id, input.importRunId, input.ordinal, input.groupHash, input.firstPhotoId, input.lastPhotoId, now, now)
+        .bind(input.id, input.importRunId, input.ordinal, input.groupHash, input.firstPhotoId, input.lastPhotoId, now, now,
+          input.manualApply?.batchId ?? null, input.manualApply?.batchId ?? null, input.importRunId, input.manualApply?.generation ?? null)
         .run();
+      if (written.meta.changes !== 1) throw new Error("batch_changed");
       const row = toGroupRow(await db.prepare(`SELECT * FROM product_groups WHERE group_hash = ?`).bind(input.groupHash).first());
       if (input.photos?.length) {
         const wanted = input.photos.map(photo => ({ apple_photo_id: photo.applePhotoId, r2_key: photo.r2Key }));

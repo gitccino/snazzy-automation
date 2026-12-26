@@ -110,6 +110,9 @@ it("requires the upload allowlist and same-origin writes before forwarding a bat
     expect(forward).not.toHaveBeenCalled();
     expect((await worker.fetch(request(true), env)).status).toBe(200);
     expect((await worker.fetch(request(true, origin), env)).status).toBe(200);
+    env.UPLOAD_ALLOWED_SUBJECTS = "";
+    expect((await worker.fetch(request(true), env)).status).toBe(403);
+    expect((await worker.fetch(request(true, origin), env)).status).toBe(403);
     expect(forward).toHaveBeenCalledTimes(2);
   } finally {
     keys.mockRestore();

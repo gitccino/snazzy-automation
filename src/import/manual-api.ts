@@ -1,13 +1,14 @@
 import { z } from "zod";
 import type { Env } from "../env";
 import { manualApplyId } from "./manual-apply";
-import { checkManualPolicy, manualIdPattern, manualPreviewKey, type ManualBatch } from "./manual-batch";
+import { checkManualPolicy, manualIdPattern, manualPreviewKey, manualTerminalExpiry, type ManualBatch } from "./manual-batch";
 import { canApplyManualReview, reviewManualGroups, savedManualReview, savedManualStarts } from "./manual-review";
 import { manualStartsSchema, type ManualBatchView } from "./manual-types";
 
 const changeSchema = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("save"), revision: z.number().int().nonnegative(), starts: manualStartsSchema }),
-  z.strictObject({ action: z.enum(["review", "done", "cancel"]), revision: z.number().int().nonnegative() }),
+  z.strictObject({ action: z.enum(["review", "done"]), revision: z.number().int().nonnegative() }),
+  z.strictObject({ action: z.literal("cancel"), revision: z.number().int().nonnegative(), confirmed: z.literal(true) }),
 ]);
 
 const privateHeaders = {
@@ -25,7 +26,7 @@ export async function manualUploadApi(env: Env, request: Request): Promise<Respo
   const batch = await env.DB.prepare(`SELECT b.*,r.settings_context_json FROM manual_upload_batches b
     JOIN import_runs r ON r.id=b.import_run_id WHERE b.id=?`).bind(id).first<ManualBatch>();
   if (!batch || url.origin !== batch.web_origin || !await checkManualPolicy(env, batch)) return problem("not_found", 404);
-  if (batch.expires_at <= new Date().toISOString()) return problem("expired", 410);
+  if (["done", "cancelled", "empty"].includes(batch.state) && batch.expires_at <= new Date().toISOString()) return problem("expired", 410);
   if (preview !== undefined) {
     if (request.method !== "GET" || preview !== "photo" || !ordinal || !/^(0|[1-9]\d{0,8})$/.test(ordinal) ||
       ["preparing", "failed", "cancelled", "empty"].includes(batch.state)) return problem("not_found", 404);
@@ -70,8 +71,10 @@ export async function manualUploadApi(env: Env, request: Request): Promise<Respo
   if (input.action === "cancel") {
     if (!["editing", "reviewed", "failed"].includes(batch.state)) return problem("batch_changed", 409);
     const [updated] = await env.DB.batch([
-      env.DB.prepare(`UPDATE manual_upload_batches SET state='cancelled',revision=revision+1,starts_json='[]',review_json=NULL,error_code=NULL
-        WHERE id=? AND revision=? AND state=?`).bind(id, batch.revision, batch.state),
+      env.DB.prepare(`UPDATE manual_upload_batches SET state='cancelled',revision=revision+1,starts_json='[]',review_json=NULL,error_code=NULL,expires_at=?
+        WHERE id=? AND revision=? AND state=?
+        AND NOT EXISTS (SELECT 1 FROM product_groups WHERE import_run_id=manual_upload_batches.import_run_id)`)
+        .bind(manualTerminalExpiry(new Date()), id, batch.revision, batch.state),
       env.DB.prepare("DELETE FROM manual_upload_photos WHERE batch_id=? AND changes()=1").bind(id),
     ]);
     return updated?.meta.changes === 1 ? view({ state: "cancelled", count: 0, revision: batch.revision + 1, starts: [], groups: null, error: null }) : problem("batch_changed", 409);

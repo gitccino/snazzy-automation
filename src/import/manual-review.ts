@@ -27,16 +27,24 @@ function airtableImage(url: string | undefined) {
   }
 }
 
-export async function reviewManualGroups(
+export function reviewManualGroups(
   env: Pick<Env, "AIRTABLE_TOKEN">,
   batch: ManualBatch,
   starts: ManualStart[],
   count: number,
   fetcher: Fetcher = fetch,
 ): Promise<ManualGroup[]> {
+  return resolveManualTargets(env, batch, groupManualStarts(starts, count), fetcher);
+}
+
+export async function resolveManualTargets(
+  env: Pick<Env, "AIRTABLE_TOKEN">,
+  batch: ManualBatch,
+  groups: ManualGroup[],
+  fetcher: Fetcher = fetch,
+) {
   const config = manualContext(batch).settings.config;
   const mappedFetch = productFieldFetch(fetcher, config);
-  const groups = groupManualStarts(starts, count);
   const matches = new Map<string, { match: ManualMatch } | { error: string }>();
   for (const group of groups) {
     if (group.error || group.start.action !== "recapture") continue;

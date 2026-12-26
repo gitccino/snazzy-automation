@@ -22,6 +22,9 @@ const errors: Record<string, string> = {
   batch_changed: "This batch changed. Reload to see the latest version.",
   unavailable: "The upload service is unavailable. Try again.",
   apply_pending: "The upload paused. Retry to continue from the saved groups.",
+  manual_recapture_busy: "Another upload is saving photos to this product. Retry to check whether it has finished.",
+  manual_recapture_unresolved: "The last save could not be verified. Retry to check it, or ask the batch owner to review it.",
+  manual_photo_changed: "Photos in a saved batch are missing or out of order. Ask the batch owner to check the album.",
   manual_qr_history: "Earlier QR history needs checking before this batch can be prepared.",
   manual_mixed_qr: "This batch contains a QR marker. Remove it before scanning again.",
 };
@@ -119,7 +122,7 @@ export function ManualUpload({ id }: { id: string }) {
       const response = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: command, revision: batch.revision, ...(starts ? { starts } : {}) }),
+        body: JSON.stringify({ action: command, revision: batch.revision, ...(starts ? { starts } : {}), ...(command === "cancel" ? { confirmed: true } : {}) }),
       });
       const data = await response.json() as ManualBatchView & { error?: string };
       if (!response.ok) throw new Error(data.error ?? "unavailable");
