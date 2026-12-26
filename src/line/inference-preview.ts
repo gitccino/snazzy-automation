@@ -1,0 +1,207 @@
+import { z } from "zod";
+import { bangkokDay, shiftDay, validDay } from "../messenger/parser";
+import { inventoryStatusCommands } from "./inventory-status-rules";
+
+export const noRecording = "ยังไม่มีการบันทึกข้อมูล";
+export const inferenceUnavailable = `ตอนนี้อ่านคำขอไม่ได้ค่ะ กรุณาลองแท็กใหม่หรือใช้คำสั่งด้วยตนเอง\n${noRecording}`;
+
+const productId = z.string().regex(/^A-?[1-9]\d{0,14}$/i).transform(value => `A-${value.replace(/^A-?/i, "")}`);
+const whole = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
+const day = z.string().regex(/^(?!0000)\d{4}-\d{2}-\d{2}$/).refine(validDay);
+const sourceRefs = z.array(z.string().regex(/^s[1-9]\d?$/)).min(1).max(10);
+const schema = <I extends string, S extends z.ZodRawShape>(intent: I, fields: S) =>
+  z.strictObject({ intent: z.literal(intent), inputs: z.strictObject(fields).partial(), sourceRefs });
+const inventoryFields = { productId, status: z.enum(["set", "release"]) };
+const schedule = z.discriminatedUnion("mode", [
+  z.strictObject({ mode: z.literal("immediate") }),
+  z.strictObject({ mode: z.literal("scheduled"), day: z.union([z.enum(["today", "tomorrow"]), day]).optional(), time: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/) }),
+]);
+const actions = {
+  search: schema("search", { productId }),
+  "mess-overview": schema("mess-overview", { page: whole }),
+  report: schema("report", { date: day, page: whole }),
+  soldout: schema("soldout", { productId, price: whole }),
+  reserve: schema("reserve", inventoryFields),
+  trade: schema("trade", inventoryFields),
+  rent: schema("rent", inventoryFields),
+  mess: schema("mess", { productId, schedule }),
+  delivery: schema("delivery", { productId, method: z.enum(["jt", "ems"]) }),
+  pickup: schema("pickup", { productId }),
+};
+const knownIntent = z.enum(Object.keys(actions) as [keyof typeof actions, ...(keyof typeof actions)[]]);
+const questionSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("sale-or-reserve"), productId, sourceRefs }),
+  z.strictObject({ kind: z.literal("confirm-price"), productId, sourceRefs }),
+  z.strictObject({ kind: z.literal("request") }),
+]);
+const envelope = z.strictObject({ actions: z.array(z.unknown()).max(10), question: z.unknown().refine(value => value !== undefined) });
+const candidate = z.object({ intent: knownIntent });
+const unsupported = z.enum(["revert", "upload", "docs", "help", "testsearch", "testsoldout", "testreport", "testupload", "testdocs"]);
+
+export type InferenceSource = { alias: string; messageId: string; text?: string };
+export type PreviewAction = z.infer<(typeof actions)[keyof typeof actions]> & { missing: string[] };
+export type InferencePreview = { actions: PreviewAction[]; sourceIds: string[]; text: string };
+
+const labels = { productId: "รหัสสินค้า", price: "ราคาขาย", status: "สถานะที่ต้องการ", schedule: "เวลาส่งแมส", method: "วิธีจัดส่ง" } as const;
+const release = /ปลด|ยกเลิก|เลิกจอง|คืนสถานะ|กลับเข้า/i;
+export const explicitSale = /ขายแล้ว|ลงขาย|ขายได้|ขายไปแล้ว|(?:ตัวนี้|A-?\d+)\s*ขาย\s*\d/i;
+export const explicitCorrection = /(?:ราคา(?:เมื่อกี้|เดิม)?ผิด|(?:แก้|เปลี่ยน)ราคา|ราคาที่ถูก|ขอแก้)/i;
+const hypothetical = /ถ้า|สมมติ|หรือไม่|ได้ไหม|ได้มั้ย|ได้หรือเปล่า|\?/;
+const intentText = {
+  search: /หา|ค้น|เช็ก|เช็ค|ดู(?:รหัส|สินค้า|ข้อมูล)/,
+  "mess-overview": /(?:คิว|รายการ|ตาราง|ดู|กี่).*แมส|แมส.*(?:คิว|รายการ|ตาราง|กี่)/,
+  report: /รายงาน|ยอดขาย|สรุปยอด/,
+  soldout: explicitSale,
+  reserve: /จอง/,
+  trade: /เทรด|แลก/,
+  rent: /เช่า/,
+  mess: /แมส|messenger/i,
+  delivery: /ส่ง|จัดส่ง|EMS|J&T/i,
+  pickup: /รับเอง|รับสินค้าเอง|มารับ|นัดรับ/,
+} satisfies Record<keyof typeof actions, RegExp>;
+const deposit = /มัดจำ|เงินจอง|ยอดจอง|deposit/i;
+const numeric = (text: string) => Array.from(text.matchAll(/(?<![\d.,])(?:\d{1,3}(?:,\d{3})+|\d+)(?![\d.,])/g), match => Number(match[0].replaceAll(",", "")));
+
+export function mentionedProducts(text: string): string[] {
+  return [...new Set(Array.from(text.matchAll(/(?<![\p{L}\p{N}])A-?([1-9]\d{0,14})(?![\dA-Za-z])/giu), match => `A-${match[1]}`))];
+}
+
+function hasSalePrice(price: number, texts: string[]) {
+  const prices = texts.flatMap(text => text.split(/\n/).flatMap(line => {
+    if (!explicitSale.test(line) || hypothetical.test(line)) return [];
+    if (deposit.test(line)) {
+      return Array.from(line.matchAll(/ราคาขาย\s*[:=]?\s*((?:\d{1,3}(?:,\d{3})+|\d+))(?![\d.,])/g), match => Number(match[1]!.replaceAll(",", "")));
+    }
+    return numeric(line.replace(/A-?[1-9]\d*|\d{1,2}[:.]\d{2}|\d{1,2}\s*(?:โมง|ทุ่ม)/gi, ""));
+  }));
+  return prices.length > 0 && prices.every(amount => amount === price);
+}
+
+function mentionsTime(text: string, time: string) {
+  const [hours, minutes] = time.split(":").map(Number) as [number, number];
+  if (new RegExp(`(?<!\\d)0?${hours}[:.]${time.slice(3)}(?!\\d)`).test(text)) return true;
+  if (minutes !== 0) return false;
+  const clockHours = ["", "หนึ่ง", "สอง", "สาม", "สี่", "ห้า", "หก", "เจ็ด", "แปด", "เก้า", "สิบ", "สิบเอ็ด"];
+  if (hours === 0) return /เที่ยงคืน/.test(text);
+  if (hours === 12) return /เที่ยง(?!คืน)/.test(text);
+  if (hours === 13) return /บ่ายโมง/.test(text);
+  if (hours > 13 && hours < 17) return text.includes(`บ่าย${clockHours[hours - 12]}`);
+  if (hours >= 19) return text.includes(`${clockHours[hours - 18]}ทุ่ม`);
+  return text.includes(`${clockHours[hours % 12]}โมง${hours >= 17 ? "เย็น" : "เช้า"}`)
+    || new RegExp(`(?<!\\d)${hours}\u0020*โมง`).test(text);
+}
+
+function mentionsDay(text: string, date: string, today: string) {
+  const [year, month, dateOfMonth] = date.split("-").map(Number);
+  return text.includes(date) || text.includes(`${dateOfMonth}/${month}/${year}`)
+    || text.includes(`${dateOfMonth}/${month}/${year! + 543}`)
+    || (date === today && /วันนี้/.test(text))
+    || (date === shiftDay(today, 1) && /พรุ่งนี้/.test(text))
+    || (date === shiftDay(today, -1) && /เมื่อวาน/.test(text));
+}
+
+function validateAction(action: z.infer<(typeof actions)[keyof typeof actions]>, texts: string[], today: string): string[] {
+  const { inputs } = action;
+  const missing: string[] = [];
+  if (!["report", "mess-overview"].includes(action.intent)) {
+    if (!("productId" in inputs) || !texts.some(text => mentionedProducts(text).includes(inputs.productId!))) missing.push(labels.productId);
+  }
+  if ("page" in inputs && !texts.some(text => new RegExp(`(?:หน้า|page)\\s*${inputs.page}(?!\\d)`, "i").test(text))) missing.push("เลขหน้า");
+  switch (action.intent) {
+    case "report":
+      if (action.inputs.date && !texts.some(text => mentionsDay(text, action.inputs.date!, today))) missing.push("วันที่รายงาน");
+      break;
+    case "soldout":
+      if (!action.inputs.price || !hasSalePrice(action.inputs.price, texts)) missing.push(labels.price);
+      break;
+    case "reserve":
+    case "trade":
+    case "rent":
+      if (!action.inputs.status || (action.inputs.status === "release" && !texts.some(text => release.test(text)))) missing.push(labels.status);
+      break;
+    case "mess": {
+      const time = action.inputs.schedule;
+      if (!time || !texts.some(text => time.mode === "immediate" ? /แมส(?:เลย|ตอนนี้)|ทันที/.test(text) :
+        mentionsTime(text, time.time) && (time.day === "tomorrow" ? /พรุ่งนี้/.test(text) :
+          !time.day || time.day === "today" ? !/พรุ่งนี้|เมื่อวาน|มะรืน/.test(text) : mentionsDay(text, time.day, today)))) missing.push(labels.schedule);
+      break;
+    }
+    case "delivery": {
+      const method = action.inputs.method;
+      if (!method || !texts.some(text => (method === "ems" ? /\bEMS\b|อีเอ็มเอส/i : /\bJ\s*[&.]?\s*T\b|เจแอนด์ที/i).test(text))) missing.push(labels.method);
+      break;
+    }
+  }
+  return missing;
+}
+
+function describe(action: PreviewAction, today: string) {
+  const lines = [`/${action.intent}`];
+  const { inputs, missing } = action;
+  if ("productId" in inputs && inputs.productId && !missing.includes(labels.productId)) lines.push(inputs.productId);
+  if ("page" in inputs && inputs.page && !missing.includes("เลขหน้า")) lines.push(`หน้า ${inputs.page}`);
+  if (action.intent === "soldout" && action.inputs.price && !missing.includes(labels.price)) lines.push(`฿${action.inputs.price.toLocaleString("en-US")}`);
+  if (action.intent === "report" && !missing.includes("วันที่รายงาน")) lines.push(action.inputs.date ?? today);
+  if (action.intent === "mess-overview") lines.push(today);
+  if (action.intent === "mess" && action.inputs.schedule && !missing.includes(labels.schedule)) {
+    const time = action.inputs.schedule;
+    lines.push(time.mode === "immediate" ? "ส่งทันที" : `${time.day === "tomorrow" ? shiftDay(today, 1) : !time.day || time.day === "today" ? today : time.day} ${time.time} น.`);
+  }
+  if (action.intent === "delivery" && action.inputs.method && !missing.includes(labels.method)) lines.push(action.inputs.method === "jt" ? "J&T" : "EMS");
+  if (action.intent === "pickup") lines.push("รับสินค้าเอง");
+  if (action.intent === "reserve" || action.intent === "trade" || action.intent === "rent") {
+    if (!missing.includes(labels.status)) lines.push(action.inputs.status === "release" ? "In" : inventoryStatusCommands[action.intent]);
+  }
+  if (missing.length) lines.push(`กรุณาระบุ${missing.join(" และ ")}ค่ะ`);
+  return lines.join(" · ");
+}
+
+export function validateInference(value: unknown, sources: readonly InferenceSource[], timestamp: number): InferencePreview {
+  const parsed = envelope.safeParse(value);
+  if (!parsed.success) return { actions: [], sourceIds: [], text: inferenceUnavailable };
+  const today = bangkokDay(timestamp);
+  const byAlias = new Map(sources.map(source => [source.alias, source]));
+  const sourceIds = new Set<string>();
+  const accepted: PreviewAction[] = [];
+  const lines: string[] = [];
+  const resolve = (refs: string[]) => {
+    const found = refs.flatMap(ref => byAlias.get(ref) ?? []);
+    return found.length === refs.length && new Set(refs).size === refs.length ? found : null;
+  };
+  for (const item of parsed.data.actions) {
+    const label = candidate.safeParse(item).data?.intent;
+    const action = label ? actions[label].safeParse(item).data : undefined;
+    const evidence = action && resolve(action.sourceRefs);
+    if (!action || !evidence) {
+      const manual = label ?? (typeof item === "object" && item !== null && "intent" in item ? unsupported.safeParse(item.intent).data : undefined);
+      const guidance = label === "mess" && !action ? "กรุณาระบุรหัสสินค้าและเวลาส่งแมสใหม่ค่ะ" : "กรุณาระบุข้อมูลใหม่";
+      lines.push(manual ? `ตรวจสอบ /${manual} ไม่ได้ค่ะ ${guidance} หรือใช้ /${manual} ด้วยตนเอง` : "มีคำขอที่ตรวจสอบไม่ได้ค่ะ กรุณาระบุคำสั่งใหม่");
+      continue;
+    }
+    const texts = evidence.flatMap(source => source.text ?? []);
+    if (!texts.some(text => !hypothetical.test(text) && intentText[action.intent].test(text))) {
+      lines.push(`ต้องการใช้ /${action.intent} จริงไหมคะ?`);
+      continue;
+    }
+    evidence.forEach(source => sourceIds.add(source.messageId));
+    const missing = validateAction(action, texts, today);
+    const preview = { ...action, inputs: { ...action.inputs }, missing } as PreviewAction;
+    for (const [key, label] of Object.entries({ ...labels, page: "เลขหน้า", date: "วันที่รายงาน" })) {
+      if (missing.includes(label)) delete (preview.inputs as Record<string, unknown>)[key];
+    }
+    accepted.push(preview);
+    lines.push(describe(preview, today));
+  }
+  const question = questionSchema.safeParse(parsed.data.question).data;
+  if (question?.kind === "request") lines.push("ต้องการให้ช่วยทำรายการอะไรคะ?");
+  else if (question) {
+    const evidence = resolve(question.sourceRefs);
+    if (evidence?.some(source => mentionedProducts(source.text ?? "").includes(question.productId))) {
+      evidence.forEach(source => sourceIds.add(source.messageId));
+      lines.push(question.kind === "sale-or-reserve" ? `ต้องการลงขายหรือลงจอง ${question.productId} คะ?` : `ขอราคาขายที่ถูกต้องของ ${question.productId} อีกครั้งค่ะ`);
+    } else lines.push("ขอรายละเอียดเพิ่มเติมอีกครั้งค่ะ");
+  }
+  if (parsed.data.question !== null && !question) lines.push("ขอรายละเอียดเพิ่มเติมอีกครั้งค่ะ");
+  if (!lines.length) lines.push("ยังไม่พบคำขอที่ชัดเจนค่ะ กรุณาระบุสิ่งที่ต้องการ");
+  return { actions: accepted, sourceIds: [...sourceIds], text: ["ตัวอย่างคำสั่งที่ตีความได้", ...lines, noRecording].join("\n") };
+}
