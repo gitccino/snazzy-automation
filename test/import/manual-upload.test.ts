@@ -103,7 +103,8 @@ async function fixture(format: "legacy" | "upgraded" = "legacy", lineGroupId = g
     stopWorkflow: () => { workflowStatus = "terminated"; } };
 }
 
-type PreviewControl = "retry" | "order" | "qr" | "policy" | "invalid-preview" | "exhausted";
+type PreviewControl = "retry" | "order" | "qr" | "policy" | "invalid-preview" | "exhausted"
+  | { status: number; persistent?: boolean; album?: boolean };
 
 async function previewWorkflowFixture(control: PreviewControl, count = 132, format: "legacy" | "upgraded" = "legacy") {
   const lineGroupId = `C-${crypto.randomUUID()}`;
@@ -115,6 +116,8 @@ async function previewWorkflowFixture(control: PreviewControl, count = 132, form
   let version = 0;
   let currentOrdinal = -1;
   let previewThrottled = false;
+  const denial = typeof control === "object" ? control : undefined;
+  const denyAlbum = () => denial?.album && downloads.some(photo => photo.ordinal === 125);
   const marker = control === "qr" ? Uint8Array.from(markerCleanJpegBytes()) : null;
   const plain = Uint8Array.from(jpeg.encode({ data: Buffer.alloc(16 * 16 * 4, 255), width: 16, height: 16 }).data);
   const original = (ordinal: number) => `${batch.id}-original-${ordinal}`;
@@ -122,6 +125,7 @@ async function previewWorkflowFixture(control: PreviewControl, count = 132, form
   const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = new URL(String(input));
     if (url.hostname === "p01-sharedstreams.icloud.com" && url.pathname.endsWith("/webstream")) {
+      if (denyAlbum()) return new Response(null, { status: 403 });
       const changed = control === "order" && downloads.length >= 40;
       return Response.json({ photos: photos.map(({ applePhotoId, captureAt, position }) => ({
         photoGuid: applePhotoId,
@@ -136,6 +140,7 @@ async function previewWorkflowFixture(control: PreviewControl, count = 132, form
       ])) });
     }
     if (url.hostname === "ckdatabasews.icloud.com" && url.pathname.endsWith("/resolve")) {
+      if (denyAlbum()) return Response.json({ results: [{ requireAppleLogin: true }] });
       version++;
       return Response.json({ results: [{
         zoneID: { zoneName: "zone", ownerRecordName: "fixture", zoneType: "REGULAR_CUSTOM_ZONE" },
@@ -163,6 +168,10 @@ async function previewWorkflowFixture(control: PreviewControl, count = 132, form
       currentOrdinal = Number(url.pathname.slice(1));
       downloads.push({ ordinal: currentOrdinal, version: Number(url.searchParams.get("v")) });
       expect(url.searchParams.get("v")).toBe(String(version));
+      if (currentOrdinal === 125 && denial &&
+        (denial.persistent || downloads.filter(photo => photo.ordinal === 125).length === 1)) {
+        return new Response("private-cdn-response", { status: denial.status });
+      }
       if (currentOrdinal === 125 && (control === "exhausted" ||
         (control === "retry" && downloads.filter(photo => photo.ordinal === 125).length === 1))) {
         return new Response(null, { status: 503 });
@@ -305,6 +314,58 @@ it.each([
   expect(await outbox()).toMatchObject([{ outcome: "failed", messages: [{ text: expect.stringContaining(error) }] }]);
   const response = await manualUploadApi(env, new Request(`${origin}/api/upload/${batch.id}/photo/0`));
   expect(response.status).toBe(404);
+});
+
+it.each([
+  ["legacy", 401],
+  ["upgraded", 403],
+  ["upgraded", 410],
+] as const)("refreshes %s download URLs after late HTTP %i", async (format, status) => {
+  const { env, batch, photos, run, outbox, downloads, writes, fetcher } =
+    await previewWorkflowFixture({ status }, 132, format);
+  await run();
+  await run();
+  expect(await readManualBatch(env.DB, batch.import_run_id)).toMatchObject({ state: "editing", error_code: null });
+  expect(downloads.map(photo => photo.ordinal)).toEqual(photos.flatMap(({ position }) => position === 125 ? [125, 125] : [position]));
+  const [before, after] = downloads.filter(photo => photo.ordinal === 125);
+  expect(after!.version).toBeGreaterThan(before!.version);
+  const rows = await manualPhotos(env.DB, batch);
+  expect(rows.map(row => [row.ordinal, row.apple_photo_id])).toEqual(photos.map(photo => [photo.position, photo.applePhotoId]));
+  expect(rows.every(row => row.original_key)).toBe(true);
+  expect(writes.size).toBe(264);
+  expect([...writes.values()].every(count => count === 1)).toBe(true);
+  expect(await outbox()).toMatchObject([{ outcome: "success", messages: [{ text: expect.stringContaining("(132 รูป)") }] }]);
+  expect(await env.DB.prepare("SELECT 1 FROM product_groups WHERE import_run_id=?").bind(batch.import_run_id).first()).toBeNull();
+  expect(fetcher.mock.calls.some(([url]) => new URL(String(url)).hostname === "api.airtable.com")).toBe(false);
+});
+
+it.each([
+  ["legacy", { status: 403, persistent: true }, "manual_download_url_rejected", 4],
+  ["upgraded", { status: 403, persistent: true }, "manual_download_url_rejected", 4],
+  ["legacy", { status: 403, album: true }, "http_4xx", 1],
+  ["upgraded", { status: 403, album: true }, "icloud_public_access_required", 1],
+  ["upgraded", { status: 404, persistent: true }, "http_4xx", 1],
+] as const)("fails closed for %s download case %j", async (format, control, code, downloadAttempts) => {
+  const { env, batch, run, outbox, downloads, attempts, writes, fetcher } = await previewWorkflowFixture(control, 132, format);
+  await run();
+  await run();
+  expect(await readManualBatch(env.DB, batch.import_run_id)).toMatchObject({ state: "failed", error_code: code });
+  const denied = downloads.filter(photo => photo.ordinal === 125);
+  expect(denied).toHaveLength(downloadAttempts);
+  expect(new Set(denied.map(photo => photo.version)).size).toBe(downloadAttempts);
+  expect(downloads.map(photo => photo.ordinal)).toEqual([
+    ...Array.from({ length: 125 }, (_, position) => position),
+    ...Array<number>(downloadAttempts).fill(125),
+  ]);
+  expect(attempts.filter(name => name === "prepare-manual-previews-120")).toHaveLength(downloadAttempts + ("album" in control ? 1 : 0));
+  expect((await manualPhotos(env.DB, batch)).filter(row => row.original_key)).toHaveLength(125);
+  expect(writes.size).toBe(250);
+  expect([...writes.values()].every(count => count === 1)).toBe(true);
+  const queued = await outbox();
+  expect(queued).toMatchObject([{ outcome: "failed", messages: [{ text: expect.stringContaining(code) }] }]);
+  expect(JSON.stringify(queued)).not.toMatch(/icloud-content\.com|private-cdn-response|\?v=/);
+  expect(await env.DB.prepare("SELECT 1 FROM product_groups WHERE import_run_id=?").bind(batch.import_run_id).first()).toBeNull();
+  expect(fetcher.mock.calls.some(([url]) => new URL(String(url)).hostname === "api.airtable.com")).toBe(false);
 });
 
 type RecordBody = { id: string; fields: Record<string, unknown> };

@@ -337,6 +337,27 @@ describe("createICloudClient.getSnapshot", () => {
 });
 
 describe("createICloudClient.download", () => {
+  it.each(["TOKEN-XYZ", "https://photos.icloud.com/shared/album/TOKEN-XYZ"])(
+    "opts in to retryable signed URL rejection for %s",
+    async album => {
+      const client = createICloudClient(album, async () => new Response(null, { status: 403 }));
+      const photo = {
+        sourceAlbumId: "fixture",
+        applePhotoId: "AAAA-1111",
+        position: 0,
+        captureAt: null,
+        derivativeUrl: "https://cvws.icloud-content.com/private-path?sig=private-signature",
+        mediaType: "image/jpeg",
+      } as const;
+      await expect(client.download(photo)).rejects.toMatchObject({ code: "HTTP_4XX", retryable: false });
+      await expect(client.download(photo, { retryExpiredUrl: true })).rejects.toMatchObject({
+        code: "manual_download_url_rejected",
+        retryable: true,
+        message: "iCloud rejected a signed photo URL",
+      });
+    },
+  );
+
   it("streams the photo's derivative URL through fetch and returns the Response", async () => {
     let requestedUrl = "";
     const fetcher = async (input: RequestInfo | URL) => {

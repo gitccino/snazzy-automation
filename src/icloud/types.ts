@@ -13,7 +13,9 @@ export interface AlbumSnapshot {
   photos: SourcePhoto[];
 }
 
+export type PhotoDownloadOptions = { retryExpiredUrl?: boolean };
+
 export type ImageSource = {
   getSnapshot(): Promise<AlbumSnapshot>;
-  download(photo: SourcePhoto): Promise<Response>;
+  download(photo: SourcePhoto, options?: PhotoDownloadOptions): Promise<Response>;
 };

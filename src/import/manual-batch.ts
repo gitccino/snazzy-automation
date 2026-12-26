@@ -247,7 +247,7 @@ export async function prepareManualPreviewChunk(env: Env, batch: ManualBatch, de
   for (const row of rows) {
     if (row.original_key) continue;
     const photo = byId.get(row.apple_photo_id)!;
-    const downloaded = await deps.imageSource.download(photo);
+    const downloaded = await deps.imageSource.download(photo, { retryExpiredUrl: true });
     assertManualPhotoResponse(downloaded, "manual_download_failed");
     const bytes = await downloaded.arrayBuffer();
     if (!bytes.byteLength) throw new Error("manual_download_empty");
