@@ -59,8 +59,8 @@ export type InferencePreview = { actions: PreviewAction[]; sourceIds: string[]; 
 
 const labels = { productId: "รหัสสินค้า", price: "ราคาขาย", status: "สถานะที่ต้องการ", schedule: "เวลาส่งแมส", method: "วิธีจัดส่ง" } as const;
 const explicitSale = /ขายแล้ว|ลงขาย|ขายได้|ขายไปแล้ว|(?:ตัวนี้|A-?\d+)\s*ขาย\s*\d/i;
-export const explicitCorrection = /(?:ราคา(?:เมื่อกี้|เดิม)?ผิด|(?:แก้|เปลี่ยน)ราคา|ราคาที่ถูก|ขอแก้)/i;
-export const hypothetical = /ถ้า|สมมติ|หรือไม่|ได้ไหม|ได้มั้ย|ได้หรือเปล่า|\?/;
+const explicitCorrection = /(?:ราคา(?:เมื่อกี้|เดิม)?ผิด|(?:แก้|เปลี่ยน)ราคา|ราคาที่ถูก|ขอแก้)/i;
+const hypothetical = /ถ้า|สมมติ|หรือไม่|ได้ไหม|ได้มั้ย|ได้หรือเปล่า|\?/;
 const intentText = {
   search: /หา|ค้น|เช็ก|เช็ค|ดู(?:รหัส|สินค้า|ข้อมูล)/,
   "mess-overview": /(?:คิว|รายการ|ตาราง|ดู|กี่).*แมส|แมส.*(?:คิว|รายการ|ตาราง|กี่)/,
@@ -103,10 +103,6 @@ function statesIntent(intent: keyof typeof actions, text: string) {
     && intentText[intent].test(text.replace(negatedPhrases, " "));
 }
 
-export function explicitSaleRequested(text: string) {
-  return statesIntent("soldout", text);
-}
-
 export function inferenceFailureFor(text: string) {
   const matches = knownIntent.options.filter(intent => statesIntent(intent, text));
   return matches.length === 1
@@ -121,6 +117,53 @@ export function mentionedProducts(text: string): string[] {
   return [...new Set(Array.from(text.matchAll(/(?<![A-Za-z0-9])A-?([1-9]\d{0,14})(?![\dA-Za-z])/giu), match => `A-${match[1]}`))];
 }
 
+const courier = /(?:ลง|จัดส่ง|ส่ง|จัด|เรียก)?[ \t]*(?:แมส|messenger)/gi;
+const otherSaleAction = /ส่ง|จอง|เช่า|เทรด|แลก|รับ(?:สินค้า)?เอง|มารับ|นัดรับ/;
+const cancelSale = /(?:ยกเลิก|เลิก)(?:การ)?(?:ลง)?ขาย/;
+const negatedCorrection = negatedPhrase("(?:แก้|เปลี่ยน)ราคา", "i");
+const amount = "(?:[1-9]\\d{0,2}(?:,\\d{3})+|[1-9]\\d*)";
+const amountSuffix = "(?:\\s*บาท)?(?:\\s*(?:นะ(?:คะ|ครับ)?|ค่ะ|คะ|ครับ))?";
+const bareAmount = new RegExp(`^${amount}${amountSuffix}$`);
+const priceOnlyCorrection = new RegExp(
+  `^(?:A-?[1-9]\\d*\\s*)?(?:ราคา(?:เมื่อกี้|เดิม)?ผิด\\s*(?:ขอ)?แก้เป็น|(?:ขอ)?(?:แก้|เปลี่ยน)ราคา(?:ขาย)?(?:เป็น)?|ราคาที่ถูก(?:ต้อง)?(?:คือ)?)\\s*${amount}${amountSuffix}$`, "i",
+);
+const saleAmounts = (text: string) =>
+  numeric(text.replace(/A-?[1-9]\d*|\d{1,2}[:.]\d{2}|\d{1,2}\s*(?:โมง|ทุ่ม)/gi, ""));
+
+export function singleSaleProduct(text: string) {
+  const products = mentionedProducts(text);
+  const sales = text.match(new RegExp(explicitSale.source, "gi"));
+  const prices = saleAmounts(text);
+  return products.length === 1 && sales?.length === 1 && statesIntent("soldout", text) && !cancelSale.test(text)
+    && !deposit.test(text) && !/หรือ/.test(text) && !otherSaleAction.test(text.replace(courier, " "))
+    && prices.length === 1 && whole.safeParse(prices[0]).success && hasSalePrice(prices[0]!, [text])
+    ? products[0]!
+    : null;
+}
+
+type SaleFollowup = { kind: "competing-price" | "unclear-correction" } | { kind: "correction"; price: number };
+
+export function saleFollowup(request: string, product: string): SaleFollowup | null {
+  if (bareAmount.test(request)) return { kind: "competing-price" };
+  if (!explicitCorrection.test(request) || mentionedProducts(request).some(id => id !== product)) return null;
+  const prices = numeric(request.replace(/A-?[1-9]\d*/gi, ""));
+  if ((!statesIntent("soldout", request) && !priceOnlyCorrection.test(request))
+    || deposit.test(request) || otherSaleAction.test(request) || cancelSale.test(request)
+    || negatedCorrection.test(request) || /แมส|messenger|หรือ|ไม่ใช่/i.test(request)
+    || prices.length !== 1 || !whole.safeParse(prices[0]).success) return { kind: "unclear-correction" };
+  return { kind: "correction", price: prices[0]! };
+}
+
+export function renderSaleCorrection(value: unknown, expected: { productId: string; price: number; sourceRefs: [string, string] }, timestamp: number) {
+  const parsed = envelope.safeParse(value);
+  if (!parsed.success || parsed.data.question !== null || parsed.data.actions.length !== 1) return;
+  const action = actions.soldout.safeParse(parsed.data.actions[0]).data;
+  if (!action || action.inputs.productId !== expected.productId || action.inputs.price !== expected.price
+    || action.sourceRefs.length !== expected.sourceRefs.length
+    || !expected.sourceRefs.every(ref => action.sourceRefs.includes(ref))) return;
+  return ["ตัวอย่างคำสั่งที่ตีความได้", describe({ ...action, missing: [] }, bangkokDay(timestamp)), noRecording].join("\n");
+}
+
 function hasSalePrice(price: number, texts: string[]) {
   const labeledPrices = (text: string) => Array.from(text.matchAll(/ราคาขาย\s*[:=]?\s*((?:\d{1,3}(?:,\d{3})+|\d+))(?![\d.,])/g), match => Number(match[1]!.replaceAll(",", "")));
   if (texts.some(text => deposit.test(text) && !labeledPrices(text).includes(price)
@@ -130,7 +173,7 @@ function hasSalePrice(price: number, texts: string[]) {
     const labeled = labeledPrices(text);
     if (deposit.test(text) || labeled.length) return labeled;
     return text.split(/\n/).filter(line => explicitSale.test(line)).flatMap(line =>
-      numeric(line.replace(/A-?[1-9]\d*|\d{1,2}[:.]\d{2}|\d{1,2}\s*(?:โมง|ทุ่ม)/gi, "")));
+      saleAmounts(line));
   });
   return prices.length > 0 && prices.every(amount => amount === price);
 }

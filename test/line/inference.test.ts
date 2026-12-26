@@ -430,8 +430,17 @@ it.each([
   const origId = `${label}-orig`;
   const quotedId = target === "preview" ? "bot-1" : origId;
   const replyMessage = (value: string) => tagged ? tag(value, quotedId) : text(value, { quotedMessageId: quotedId });
-  await h.replay(lineEvent(origId, tag("A1234 ขายแล้ว 15900")));
-  await h.replay(lineEvent(`${label}-bare`, replyMessage("16900"), colleague));
+  h.anthropic.mockImplementationOnce(body => {
+    const context = modelContext(body);
+    const current = context.messages.find(message => message.current)!;
+    return modelReply({ actions: [
+      sale(context, 15900),
+      proposal("mess", { productId: "A1234", schedule: { mode: "scheduled", day: "tomorrow", time: "14:00" } }, [current.alias]),
+    ], question: null });
+  });
+  await h.replay(lineEvent(origId, tag("A1234 ขายแล้ว 15900 ลงแมสพรุ่งนี้บ่ายสองด้วย")));
+  expect(h.replies[0]?.messages[0]?.text).toContain("/mess · A-1234");
+  await h.replay(lineEvent(`${label}-bare`, replyMessage("16900 ค่ะ"), colleague));
   expect(h.anthropic).toHaveBeenCalledOnce();
   expect(h.replies[1]?.messages[0]?.text).toContain("ราคาไหนคือราคาขายที่ถูกต้องของ A-1234");
   expect(h.replies[1]?.messages[0]?.text).toContain(noRecording);
@@ -442,14 +451,75 @@ it.each([
     expect(context.messages.find(message => message.text?.includes("15900"))?.speaker).toBe("requester");
     return modelReply({ actions: [sale(context, 16900)], question: null });
   });
-  await h.replay(lineEvent(`${label}-correct`, replyMessage("ตัวนี้ขาย 16900 นะ ราคาเมื่อกี้ผิด"), colleague));
+  await h.replay(lineEvent(`${label}-correct`, replyMessage("ราคาเมื่อกี้ผิด แก้เป็น 16900"), colleague));
   expect(h.anthropic).toHaveBeenCalledTimes(2);
   expect(h.replies[2]?.messages[0]?.text).toContain("/soldout · A-1234 · ฿16,900");
   expect(h.replies[2]?.messages[0]?.text).toContain(noRecording);
+  expect(h.replies[2]?.messages[0]?.text).not.toContain("/mess");
   expect(await h.env.DB.prepare("SELECT COUNT(*) AS n FROM line_context WHERE group_id=? AND json_extract(payload,'$.type')='inference-preview'").bind(group).first("n")).toBe(1);
   const link = await h.env.DB.prepare("SELECT payload FROM line_context WHERE group_id=? AND message_id='bot-1'").bind(group).first<string>("payload");
   expect(JSON.parse(link!)).toEqual({ type: "inference-preview", originalId: origId, sourceIds: [origId] });
   expect(await h.env.DB.prepare("SELECT COUNT(*) AS n FROM pending_line_commands").first("n")).toBe(0);
+});
+
+it("asks locally when a quoted correction has deposits, competing amounts, or contradictory instructions", async () => {
+  const h = setup();
+  await h.replay(lineEvent("conflicting-correction-orig", tag("A1234 ขายแล้ว 15900 ลงแมสพรุ่งนี้บ่ายสองด้วย")));
+  const replies = [
+    "ราคาเมื่อกี้ผิด แก้เป็นยอดมัดจำ 16900",
+    "ราคาเมื่อกี้ผิด แก้เป็น 16900 หรือ 17900",
+    "ราคาเมื่อกี้ผิด แก้เป็น 16900 แต่ห้ามลงขาย",
+    "ราคาเมื่อกี้ผิด แก้เป็น 16900 ไม่ใช่ราคาขาย",
+    "ราคาเมื่อกี้ผิด แก้เป็น 16900 ขอจองไว้ก่อน",
+    "ไม่ต้องแก้ราคา ตัวนี้ขาย 16900",
+  ];
+  for (const [index, value] of replies.entries()) {
+    await h.replay(lineEvent(`conflicting-correction-${index}`, tag(value, "conflicting-correction-orig"), colleague));
+  }
+  expect(h.anthropic).toHaveBeenCalledOnce();
+  expect(h.replies.slice(1)).toHaveLength(replies.length);
+  for (const reply of h.replies.slice(1)) {
+    expect(reply.messages[0]?.text).toContain("ขอราคาขายที่ถูกต้องของ A-1234 อีกครั้งค่ะ");
+    expect(reply.messages[0]?.text).not.toContain("/soldout");
+  }
+});
+
+it("requires an unambiguous quoted sale before interpreting a price-only reply", async () => {
+  const h = setup();
+  for (const [index, original] of [
+    "A1234 ขายแล้ว 15900 ลงแมสให้ A5678",
+    "A1234 ขายแล้ว 15900 หรือ 17900",
+    "A1234 ขายแล้ว 15900 ห้ามลงขาย",
+    "A1234 ขายแล้ว มัดจำ 15900",
+    "A1234 ขายแล้ว 15900 แต่ขอจองไว้",
+    "A1234 ขายแล้ว 15900 ลงแมสพรุ่งนี้ และขายแล้ว 18900",
+  ].entries()) {
+    const origId = `unclear-original-${index}`;
+    await h.replay(lineEvent(origId, tag(original)));
+    await h.replay(lineEvent(`unclear-correction-${index}`, text("ราคาเมื่อกี้ผิด แก้เป็น 16900", { quotedMessageId: origId }), colleague));
+  }
+  expect(h.anthropic).toHaveBeenCalledTimes(6);
+  expect(h.replies).toHaveLength(6);
+});
+
+it.each(["wrong-price", "missing-quote", "courier-sibling"])("rejects a correction model response with %s", async variant => {
+  const h = setup();
+  const origId = `guard-original-${variant}`;
+  await h.replay(lineEvent(origId, tag("A1234 ขายแล้ว 15900 ลงแมสพรุ่งนี้บ่ายสองด้วย")));
+  h.anthropic.mockImplementationOnce(body => {
+    const context = modelContext(body);
+    const current = context.messages.find(message => message.current)!;
+    const corrected = sale(context, variant === "wrong-price" ? 15900 : 16900);
+    if (variant === "missing-quote") corrected.sourceRefs = [current.alias];
+    return modelReply({ actions: variant === "courier-sibling" ? [
+      corrected, proposal("mess", { productId: "A1234" }, [current.alias]),
+    ] : [corrected], question: null });
+  });
+  await h.replay(lineEvent(`guard-correction-${variant}`, text("ราคาเมื่อกี้ผิด แก้เป็น 16900", { quotedMessageId: origId }), colleague));
+  expect(h.anthropic).toHaveBeenCalledTimes(2);
+  expect(h.replies[1]?.messages[0]?.text).toContain("ขอราคาขายที่ถูกต้องของ A-1234 อีกครั้งค่ะ");
+  expect(h.replies[1]?.messages[0]?.text).not.toContain("/soldout");
+  expect(h.replies[1]?.messages[0]?.text).not.toContain("/mess");
 });
 
 it("keeps unrelated tagged requests independent and enforces group, staff and product boundaries on quoted sales", async () => {

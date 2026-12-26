@@ -4,7 +4,7 @@ import type { PrivateLineReply } from "./reply-delivery";
 import { bangkokDay } from "../messenger/parser";
 import { loadSettingsSnapshot } from "../settings/runtime";
 import { draftSourcesValid, readLineContext, type RetainedLineMessage } from "./context";
-import { explicitCorrection, explicitSaleRequested, inferenceFailureFor, inferenceUnavailable, mentionedProducts, noRecording, validateInference } from "./inference-preview";
+import { inferenceFailureFor, inferenceUnavailable, noRecording, renderSaleCorrection, saleFollowup, singleSaleProduct, validateInference } from "./inference-preview";
 
 const minute = 60_000;
 const currentEventSkewMs = 5000;
@@ -88,7 +88,7 @@ soldout: productId, price (positive whole baht). Require explicit sale in staff 
 reserve, trade, rent: productId, status (set or explicit release, never toggle).
 mess: productId, schedule ({"mode":"immediate"} or {"mode":"scheduled","day":"today|tomorrow|YYYY-MM-DD","time":"HH:MM"}). A time alone is today in Bangkok.
 delivery: productId, method (jt or ems). pickup: productId.
-Question is null or {"kind":"request","sourceRefs":["s1"],"wording":"อยากให้ช่วยทำรายการอะไรคะ?"} or {"kind":"sale-or-reserve"|"confirm-price","productId":"A-1234","sourceRefs":["s1"],"wording":"..."}. Phrase one short Thai question of at most 120 characters. Cite the current request or its relevant quote. Include the exact grounded product ID once for sale-or-reserve or confirm-price, and no other numbers. Examples: "สำหรับ A-1234 ต้องการขายหรือจองไว้ดีคะ?" and "ราคาขายที่ถูกต้องของ A-1234 คือเท่าไหร่คะ?" Do not include operational claims, approval, instructions, contact details, or links. Use sale-or-reserve for ambiguous intent such as A1234 ลูกค้าเอาค่ะ 15900. Ask for missing details when evidence is insufficient. Never propose an action the requester explicitly negated. In a correction, cite only the current correction and the original sale, and propose only the corrected sale. For a deferred command you can return an action with that intent, empty inputs and available refs so staff get manual guidance.`;
+Question is null or {"kind":"request","sourceRefs":["s1"],"wording":"อยากให้ช่วยทำรายการอะไรคะ?"} or {"kind":"sale-or-reserve"|"confirm-price","productId":"A-1234","sourceRefs":["s1"],"wording":"..."}. Phrase one short Thai question of at most 120 characters. Cite the current request or its relevant quote. Include the exact grounded product ID once for sale-or-reserve or confirm-price, and no other numbers. Examples: "สำหรับ A-1234 ต้องการขายหรือจองไว้ดีคะ?" and "ราคาขายที่ถูกต้องของ A-1234 คือเท่าไหร่คะ?" Do not include operational claims, approval, instructions, contact details, or links. Use sale-or-reserve for ambiguous intent such as A1234 ลูกค้าเอาค่ะ 15900. Ask for missing details when evidence is insufficient. Never propose an action the requester explicitly negated. In a correction, the quoted request establishes the explicit sale and product. Take only the replacement price from the current message. Cite both sources and propose only the corrected sale, even if the quote also requests a courier. For a deferred command you can return an action with that intent, empty inputs and available refs so staff get manual guidance.`;
 
 async function ask(env: Env, content: unknown[], timestamp: number) {
   const response = await fetch("https://api.anthropic.com/v1/messages", {
@@ -115,14 +115,6 @@ function stripMentions(message: RetainedLineMessage) {
     && offset >= range.index && offset < range.index + range.length) ? " " : char).join("").trim();
 }
 
-function singleSaleProduct(text: string) {
-  const products = mentionedProducts(text);
-  return products.length === 1 && explicitSaleRequested(text)
-    && !/ถ้า|สมมติ|แมส|ส่ง|จอง|เช่า|เทรด|แลก|รับเอง|[?]/.test(text)
-    ? products[0]!
-    : null;
-}
-
 export async function prepareLineInference(env: Env, ref: Reference): Promise<PrivateLineReply | undefined> {
   const now = Date.now();
   if (ref.timestamp - now > currentEventSkewMs || now - ref.timestamp > minute) return;
@@ -145,12 +137,9 @@ export async function prepareLineInference(env: Env, ref: Reference): Promise<Pr
     && !quoted.text?.trimStart().startsWith("/") && selfMention(quoted)
     ? singleSaleProduct(stripMentions(quoted))
     : null;
-  const request = stripMentions(current);
-  const productInReply = mentionedProducts(request);
-  const sameProduct = !productInReply.length || (productInReply.length === 1 && productInReply[0] === quotedSale);
-  const correction = !!quotedSale && explicitCorrection.test(request) && explicitSaleRequested(request) && sameProduct;
-  const competingPrice = !!quotedSale && /^\s*\d[\d,]*(?:\s*บาท)?\s*$/.test(request);
-  const followup = correction || competingPrice;
+  const request = stripMentions(current).trim();
+  const followup = quotedSale ? saleFollowup(request, quotedSale) : null;
+  const correction = followup?.kind === "correction" ? followup : null;
   if (!followup && !tagged) return;
   const original = followup ? quoted! : current;
   const originalId = original.id;
@@ -163,8 +152,11 @@ export async function prepareLineInference(env: Env, ref: Reference): Promise<Pr
   let text = inferenceUnavailable;
   let canLink = false;
   try {
-    if (competingPrice) {
+    const askPrice = `ขอราคาขายที่ถูกต้องของ ${saleProduct} อีกครั้งค่ะ\n${noRecording}`;
+    if (followup?.kind === "competing-price") {
       text = `ราคาไหนคือราคาขายที่ถูกต้องของ ${saleProduct} ค่ะ\n${noRecording}`;
+    } else if (followup?.kind === "unclear-correction") {
+      text = askPrice;
     } else {
       const ids = [...new Set([link ? undefined : current.quotedMessageId, followup ? original.quotedMessageId : undefined].filter((id): id is string => !!id))];
       const rows = (await Promise.all((ids.length ? ids : [undefined]).map(id =>
@@ -186,7 +178,7 @@ export async function prepareLineInference(env: Env, ref: Reference): Promise<Pr
         .map((item, index) => {
           const alias = `s${index + 1}`;
           if (item.userId && !speakers.has(item.userId)) speakers.set(item.userId, `staff${speakers.size}`);
-          return { alias, messageId: item.id, speaker: speakers.get(item.userId!), current: item.id === current.id, quoted: ids.includes(item.id) || (correction && item.id === originalId), text: item.type === "text" ? stripMentions(item).slice(0, 2000) : undefined };
+          return { alias, messageId: item.id, speaker: speakers.get(item.userId!), current: item.id === current.id, quoted: ids.includes(item.id) || (!!correction && item.id === originalId), text: item.type === "text" ? stripMentions(item).slice(0, 2000) : undefined };
         });
       if (correction && !sources.some(source => source.messageId === originalId)) {
         sources.push({ alias: `s${sources.length + 1}`, messageId: originalId, speaker: "requester", current: false, quoted: true, text: stripMentions(original).slice(0, 2000) });
@@ -194,7 +186,7 @@ export async function prepareLineInference(env: Env, ref: Reference): Promise<Pr
       const sourceAliases = new Map(sources.map(source => [source.messageId, source.alias]));
       const messages = sources.map(({ messageId, ...source }) => ({ ...source, hasImage: images.has(messageId) }));
       const content = [
-        { type: "text", text: JSON.stringify({ correction, messages }) },
+        { type: "text", text: JSON.stringify({ correction: !!correction, messages }) },
         ...[...images].flatMap(([id, block]) => [{ type: "text", text: `Image source: ${sourceAliases.get(id)}` }, block]),
       ];
       sourceIds = [...new Set([...required, ...sources.map(source => source.messageId)])];
@@ -203,23 +195,24 @@ export async function prepareLineInference(env: Env, ref: Reference): Promise<Pr
       const prior = sources.find(source => source.quoted && source.text)
         ?? (!current.quotedMessageId ? [...sources].reverse().find(source => !source.current && source.speaker === "requester" && source.text) : undefined);
       const primary = request && !deictic.test(request) ? sources.find(source => source.current) : prior;
-      text = inferenceFailureFor(primary?.text ?? "");
-      let value = await ask(env, content, ref.timestamp);
+      text = correction ? askPrice : inferenceFailureFor(primary?.text ?? "");
+      const value = await ask(env, content, ref.timestamp);
       if (!await valid(sourceIds)) throw new Error("inference_context_changed");
       if (correction) {
-        const result = z.strictObject({ actions: z.tuple([z.object({ intent: z.literal("soldout") }).passthrough()]), question: z.null() }).safeParse(value);
-        if (!result.success) value = null;
-        const originalSource = sources.find(source => source.messageId === originalId);
-        if (originalSource) originalSource.text = saleProduct!;
+        const currentAlias = sourceAliases.get(current.id);
+        const originalAlias = sourceAliases.get(originalId);
+        if (saleProduct && currentAlias && originalAlias) {
+          text = renderSaleCorrection(value, {
+            productId: saleProduct, price: correction.price, sourceRefs: [currentAlias, originalAlias],
+          }, ref.timestamp) ?? askPrice;
+        }
+      } else {
+        const preview = validateInference(value, sources, ref.timestamp, primary ?? null);
+        if (preview.text !== inferenceUnavailable) text = preview.text;
+        const sales = preview.actions.filter(action => action.intent === "soldout");
+        canLink = !!saleProduct && sales.length === 1
+          && sales[0]?.inputs.productId === saleProduct && !sales[0].missing.length;
       }
-      const evidence = correction ? sources.filter(source => source.messageId === current.id || source.messageId === originalId) : sources;
-      const preview = validateInference(value, evidence, ref.timestamp, primary ?? null);
-      if (preview.text !== inferenceUnavailable) text = preview.text;
-      if (correction && (preview.actions.length !== 1 || preview.actions[0]?.intent !== "soldout"
-        || preview.actions[0].inputs.productId !== saleProduct || preview.actions[0].missing.length)) {
-        text = `ขอราคาขายที่ถูกต้องของ ${saleProduct} อีกครั้งค่ะ\n${noRecording}`;
-      }
-      canLink = !!saleProduct && !followup && preview.actions.length === 1 && preview.actions[0]?.intent === "soldout" && preview.actions[0].inputs.productId === saleProduct;
     }
   } catch {
     // The Worker fallback is safe to show only while its source remains available.
