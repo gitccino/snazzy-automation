@@ -1,5 +1,12 @@
 import { runManualApply } from "./manual-apply";
-import { finishManualPreparation, manualContext, prepareManualBatch, readManualBatch } from "./manual-batch";
+import {
+  assertManualPhotoResponse,
+  finishManualPreparation,
+  manualContext,
+  manualPreviewChunkSize,
+  prepareManualPreviewChunk,
+  readManualBatch,
+} from "./manual-batch";
 import { earlySetupResult } from '../line/early-setup-notice';
 import { createWorkflowFeedbackRepository } from '../db/workflow-feedback';
 import { createLineReplyRepository } from '../db/line-reply-repository';
@@ -208,25 +215,35 @@ export class ImportWorkflow extends WorkflowEntrypoint<
       const batch = await readManualBatch(this.env.DB, event.payload.importRunId);
       if (!batch) throw new Error("manual_batch_missing");
       if (batch.state !== "preparing") return { kind: "manual-prepare" };
-      let failure: string | undefined;
-      try {
-        await step.do("prepare-manual-previews", { retries: { limit: 2, delay: "10 seconds" } }, async () => {
+      const prepareChunk = (offset: number, expectedCount?: number) => step.do(
+        `prepare-manual-previews-${offset}`,
+        { retries: { limit: 3, delay: "10 seconds", backoff: "exponential" } },
+        async () => {
           try {
             const context = manualContext(batch);
             const imageSource = createICloudClient(await resolvePinnedICloudSource(this.env, context.importSource), fetch.bind(globalThis));
             const clock = { now: () => new Date() };
-            await prepareManualBatch(this.env, batch, {
-              imageSource, marker: createMarkerDetector(this.env.IMAGES),
+            return await prepareManualPreviewChunk(this.env, batch, {
+              imageSource,
+              marker: createMarkerDetector(this.env.IMAGES,
+                response => assertManualPhotoResponse(response, "manual_marker_unavailable")),
               assets: createAssetStore(this.env.IMAGES_BUCKET, {
                 signingSecret: this.env.ASSET_URL_SIGNING_SECRET, publicBaseUrl: context.settings.config.publicBaseUrl,
               }, clock, this.env.DB),
-            });
+            }, { offset, expectedCount });
           } catch (error) {
-            const message = workflowFailureMessage(durableErrorCode(error, "manual_preview_failed"), "Unable to prepare photo previews.");
+            const message = workflowFailureMessage(durableErrorCode(error, "manual_preview_failed").toLowerCase(), "Unable to prepare photo previews.");
             if (error instanceof OperationalError && !isRetryable(error)) throw new NonRetryableError(message);
             throw new Error(message);
           }
-        });
+        },
+      );
+      let failure: string | undefined;
+      try {
+        const photoCount = await prepareChunk(0);
+        for (let offset = manualPreviewChunkSize; offset < photoCount; offset += manualPreviewChunkSize) {
+          await prepareChunk(offset, photoCount);
+        }
       } catch (error) {
         failure = durableErrorCode(error, "manual_preview_failed");
       }

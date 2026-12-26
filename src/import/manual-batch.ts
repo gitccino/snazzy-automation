@@ -207,10 +207,27 @@ async function selectPhotos(db: D1Database, batch: ManualBatch, source: ImageSou
   return { photos: gap === -1 ? candidates : candidates.slice(0, gap), hasMore: gap !== -1 };
 }
 
-export async function prepareManualBatch(env: Env, batch: ManualBatch, deps: Pick<ImportServiceDeps, "imageSource" | "marker" | "assets">) {
-  if (batch.state !== "preparing") return;
+type ManualPreviewDeps = Pick<ImportServiceDeps, "imageSource" | "marker" | "assets">;
+type ManualPreviewRange = { offset: number; expectedCount?: number };
+
+export const manualPreviewChunkSize = 40;
+
+export function assertManualPhotoResponse(response: Response, code: string) {
+  if (response.ok) return;
+  throw new OperationalError(code, code, response.status === 429 || response.status >= 500);
+}
+
+export async function prepareManualBatch(env: Env, batch: ManualBatch, deps: ManualPreviewDeps) {
+  await prepareManualPreviewChunk(env, batch, deps);
+}
+
+export async function prepareManualPreviewChunk(env: Env, batch: ManualBatch, deps: ManualPreviewDeps, range?: ManualPreviewRange) {
+  if (batch.state !== "preparing") return 0;
   if (!await checkManualPolicy(env, batch)) throw new OperationalError("manual_policy_changed", "Upload policy changed", false);
   let reserved = await manualPhotos(env.DB, batch);
+  if (range?.expectedCount !== undefined && reserved.length !== range.expectedCount) {
+    throw new OperationalError("manual_photo_changed", "The frozen photo count changed", false);
+  }
   if (!reserved.length) {
     const { photos, hasMore } = await selectPhotos(env.DB, batch, deps.imageSource);
     if (photos.length) {
@@ -223,34 +240,38 @@ export async function prepareManualBatch(env: Env, batch: ManualBatch, deps: Pic
       reserved = await manualPhotos(env.DB, batch);
     }
   }
-  if (!reserved.length) return;
+  if (!reserved.length) return 0;
   const photos = await orderedManualAlbum(batch, deps.imageSource);
   const byId = checkRetainedOrder(photos, await retainedBatches(env.DB, batch.album_id));
-  for (const row of reserved) {
-    const photo = byId.get(row.apple_photo_id)!;
+  const rows = range ? reserved.slice(range.offset, range.offset + manualPreviewChunkSize) : reserved;
+  for (const row of rows) {
     if (row.original_key) continue;
+    const photo = byId.get(row.apple_photo_id)!;
     const downloaded = await deps.imageSource.download(photo);
-    if (!downloaded.ok) throw new Error("manual_download_failed");
+    assertManualPhotoResponse(downloaded, "manual_download_failed");
     const bytes = await downloaded.arrayBuffer();
     if (!bytes.byteLength) throw new Error("manual_download_empty");
     if (await deps.marker.detect(bytes) !== "none")
       throw new OperationalError("manual_mixed_qr", "Remove QR markers before scanning again", false);
     const { r2Key } = await deps.assets.putIfAbsent(await sha256Hex(bytes), "jpg", bytes, photo.mediaType);
-    const preview = await renderAirtablePreview(env.IMAGES, new Blob([bytes]).stream());
+    const preview = await renderAirtablePreview(env.IMAGES, new Blob([bytes]).stream(),
+      response => assertManualPhotoResponse(response, "product_image_preview_invalid"));
     const previewBytes = await preview.arrayBuffer();
     if (!previewBytes.byteLength) throw new Error("manual_preview_empty");
     await env.IMAGES_BUCKET.put(manualPreviewKey(batch.id, row.ordinal), previewBytes, { httpMetadata: { contentType: "image/jpeg" } });
     await env.DB.prepare("UPDATE manual_upload_photos SET original_key=? WHERE batch_id=? AND ordinal=?")
       .bind(r2Key, batch.id, row.ordinal).run();
   }
+  return reserved.length;
 }
 
 export async function finishManualPreparation(env: Env, batch: ManualBatch, error?: string) {
   const [photos, latest] = await Promise.all([manualPhotos(env.DB, batch), readManualBatch(env.DB, batch.import_run_id)]);
+  if (latest?.state !== "preparing") return;
   if (!error && photos.some(photo => !photo.original_key)) throw new Error("manual_preview_incomplete");
   const state = error ? "failed" : photos.length ? "editing" : "empty";
   const message = state === "editing"
-    ? `รูปพร้อมจัดกลุ่มแล้ว (${photos.length} รูป)\n${batch.web_origin}/upload/${batch.id}${latest?.has_more_photos ? "\nส่ง /upload อีกครั้งเพื่อจัดกลุ่มรูปชุดถัดไป" : ""}`
+    ? `รูปพร้อมจัดกลุ่มแล้ว (${photos.length} รูป)\n${batch.web_origin}/upload/${batch.id}${latest.has_more_photos ? "\nส่ง /upload อีกครั้งเพื่อจัดกลุ่มรูปชุดถัดไป" : ""}`
     : state === "empty" ? "ไม่มีรูปใหม่สำหรับจัดกลุ่ม"
     : `เตรียมรูปไม่สำเร็จ (${error}) เปิดชุดนี้เพื่อยกเลิกและสแกนใหม่\n${batch.web_origin}/upload/${batch.id}`;
   const current = await loadSettingsSnapshot(env);
