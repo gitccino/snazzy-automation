@@ -1,3 +1,4 @@
+import { readManualBatch, startManualBatch } from "../import/manual-batch";
 import { captureOperationContext } from "../settings/runtime";
 import { saveImportContextIfAbsent, parseContext, serializeContext } from "../db/execution-context-repository";
 import type { OperationContext } from "../settings/schema";
@@ -59,6 +60,9 @@ async function startImport(
         )
           .bind(importRunId)
           .first<{ status: string; source_album_id: string; settings_context_json: string | null }>();
+  if (trigger === "line" && trustedEventId && (!existing ? env.LINE_UPLOAD_MODE === "manual" : await readManualBatch(env.DB, importRunId))) {
+    return startManualBatch(env, importRunId, context);
+  }
   if (
     existing &&
     existing.status !== "running" &&
@@ -98,6 +102,7 @@ async function startImport(
         const owner = await env.DB.prepare("SELECT id, settings_context_json FROM import_runs WHERE source_album_id = ? AND status = 'running'")
           .bind(sourceAlbumId).first<{ id: string; settings_context_json: string | null }>();
         if (owner) {
+          if (await readManualBatch(env.DB, owner.id)) return Response.json({ status: "already_running" }, { status: 409 });
           let ownerGroup: string | null = null;
           try { ownerGroup = parseContext(owner.settings_context_json)?.replyGroupId ?? null; } catch { /* Unreadable ownership is not evidence of ownership. */ }
           if (ownerGroup === context.replyGroupId) {

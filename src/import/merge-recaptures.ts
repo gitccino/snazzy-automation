@@ -148,6 +148,7 @@ function matchesDesired(current: Attachment[], desired: DesiredAttachment[]): bo
 
 export async function runMergeRecapture(options: {
   env: MergeRecaptureEnv;
+  target?: { recordId: string; productRecordId: string; systemGroupId: string };
   fetch?: Fetcher;
   now?: () => Date;
   sleep?: (milliseconds: number) => Promise<void>;
@@ -194,7 +195,9 @@ export async function runMergeRecapture(options: {
   const records = new Map<string, z.infer<typeof PageSchema>["records"][number]>();
   const seenOffsets = new Set<string>();
   let offset: string | undefined;
-  do {
+  if (options.target) {
+    records.set(options.target.recordId, { id: options.target.recordId, fields: {} });
+  } else do {
     const url = new URL(recapturesUrl);
     url.searchParams.set("filterByFormula", "{Applied At}=BLANK()");
     url.searchParams.set("pageSize", "100");
@@ -226,8 +229,17 @@ export async function runMergeRecapture(options: {
       let recapture = await readRecapture(recordId);
       const fields = recapture.fields;
       linkedProductId = fields.Product.length === 1 ? fields.Product[0] : undefined;
+      if (options.target && (linkedProductId !== options.target.productRecordId || fields["System Group ID"] !== options.target.systemGroupId)) {
+        throw new Error("Target recapture identity changed");
+      }
       let skipped: string | undefined;
-      if (fields["Applied At"]) skipped = "Already applied";
+      if (fields["Applied At"]) {
+        if (options.target) {
+          const plan = MergePlanSchema.parse(JSON.parse(fields["Merge Plan"] ?? "null"));
+          assertPlanMatches(plan, recapture, options.target.productRecordId);
+        }
+        skipped = "Already applied";
+      }
       else if (fields.Product.length !== 1) skipped = "Link exactly one Product before merging";
       else if (linkedProductId && blockedProducts.has(linkedProductId)) skipped = "An earlier batch for this Product failed; retry it before this batch";
       if (skipped) {

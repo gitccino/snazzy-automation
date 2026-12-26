@@ -1,0 +1,246 @@
+import { validateReplyMessages } from "../line/client";
+import type { TerminalResultV1 } from "../line/reply-types";
+import type { Env } from "../env";
+import type { ImageSource } from "../icloud/types";
+import { serializeContext, parseContext } from "../db/execution-context-repository";
+import type { OperationContext } from "../settings/schema";
+import { captureICloudImportSource } from "../settings/icloud-source";
+import { loadSettingsSnapshot } from "../settings/runtime";
+import { importWorkflowId, sha256Hex } from "../shared/ids";
+import { OperationalError } from "../shared/errors";
+import { renderAirtablePreview } from "./preview";
+import { isCaptureEligible } from "./capture-cutoff";
+import type { ImportServiceDeps } from "./service";
+import type { ManualBatchState } from "./manual-types";
+
+const clock = { now: () => new Date() };
+export const manualIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+
+export type ManualBatch = {
+  id: string;
+  import_run_id: string;
+  album_id: string;
+  group_id: string;
+  web_origin: string;
+  recaptures_table_id: string | null;
+  expires_at: string;
+  state: ManualBatchState;
+  revision: number;
+  generation: number;
+  starts_json: string;
+  review_json: string | null;
+  error_code: string | null;
+  settings_context_json: string;
+};
+
+export type ManualPhoto = {
+  apple_photo_id: string;
+  ordinal: number;
+  capture_at: string | null;
+  original_key: string | null;
+};
+
+export function readManualBatch(db: D1Database, runId: string) {
+  return db.prepare(`SELECT b.*, r.settings_context_json FROM manual_upload_batches b
+    JOIN import_runs r ON r.id=b.import_run_id WHERE b.import_run_id=?`).bind(runId).first<ManualBatch>();
+}
+
+export function manualContext(batch: ManualBatch) {
+  const context = parseContext(batch.settings_context_json);
+  if (!context?.importSource || context.importSource.sourceAlbumId !== batch.album_id ||
+    context.replyGroupId !== batch.group_id) throw new Error("manual_context_changed");
+  return { ...context, importSource: context.importSource };
+}
+
+export async function checkManualPolicy(env: Env, batch: ManualBatch) {
+  if (env.CONFIGURATION_MODE === "maintenance" || manualWebOrigin(env) !== batch.web_origin) return false;
+  const { settings: { config: pinned } } = manualContext(batch);
+  const { config } = await loadSettingsSnapshot(env);
+  return config.lineAllowedGroupIds.includes(batch.group_id) &&
+    config.airtableBaseId === pinned.airtableBaseId &&
+    config.airtableProductsTableId === pinned.airtableProductsTableId &&
+    config.productIdPrefix === pinned.productIdPrefix &&
+    JSON.stringify(Object.entries(config.airtableProductFieldMap ?? {}).sort()) ===
+      JSON.stringify(Object.entries(pinned.airtableProductFieldMap ?? {}).sort()) &&
+    (env.AIRTABLE_RECAPTURES_TABLE_ID ?? null) === batch.recaptures_table_id;
+}
+
+export function manualWebOrigin(env: Pick<Env, "MANUAL_UPLOAD_WEB_ORIGIN">): string | null {
+  try {
+    const origin = new URL(env.MANUAL_UPLOAD_WEB_ORIGIN ?? "");
+    return origin.origin === env.MANUAL_UPLOAD_WEB_ORIGIN &&
+      (origin.protocol === "https:" || (origin.protocol === "http:" && ["localhost", "127.0.0.1"].includes(origin.hostname)))
+      ? origin.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+async function dispatchManualPreparation(env: Env, batch: ManualBatch, recovering = false) {
+  const id = importWorkflowId(batch.import_run_id);
+  const status = () => env.IMPORT_WORKFLOW.get(id).then(instance => instance.status()).catch(() => null);
+  if (recovering) {
+    const state = await status();
+    if (state && ["errored", "terminated", "complete"].includes(state.status)) {
+      await finishManualPreparation(env, batch, "manual_preview_interrupted");
+      return;
+    }
+  }
+  try {
+    await env.IMPORT_WORKFLOW.createBatch([{ id, params: { kind: "manual-prepare", importRunId: batch.import_run_id } }]);
+  } catch {
+    const saved = await status();
+    if (!saved || saved.status === "unknown") {
+      throw new OperationalError("workflow_start_failed", "Manual preview workflow handoff unconfirmed", true);
+    }
+  }
+}
+
+export async function startManualBatch(env: Env, runId: string, context: OperationContext) {
+  const existing = await readManualBatch(env.DB, runId);
+  const groupId = context.replyGroupId;
+  const origin = manualWebOrigin(env);
+  if (!groupId || !context.settings.config.lineAllowedGroupIds.includes(groupId) ||
+    (existing ? existing.group_id !== groupId : !origin)) {
+    return Response.json({ status: "import_trigger_failed" }, { status: 503 });
+  }
+  if (!existing) {
+    const source = context.importSource ?? await captureICloudImportSource(env, context.settings.config);
+    const now = clock.now();
+    try {
+      await env.DB.batch([
+        env.DB.prepare(`INSERT INTO import_runs (id,source_album_id,trigger,status,started_at,settings_context_json)
+          VALUES (?,?,'line','running',?,?)`).bind(runId, source.sourceAlbumId, now.toISOString(), serializeContext({ ...context, importSource: source })),
+        env.DB.prepare(`INSERT INTO manual_upload_batches
+          (id,import_run_id,album_id,group_id,web_origin,recaptures_table_id,expires_at,state)
+          VALUES (?,?,?,?,?,?,?,'preparing')`).bind(crypto.randomUUID(), runId, source.sourceAlbumId, groupId,
+          origin, env.AIRTABLE_RECAPTURES_TABLE_ID ?? null, new Date(+now + 7 * 86400000).toISOString()),
+      ]);
+    } catch (error) {
+      if (!await readManualBatch(env.DB, runId)) {
+        const owner = await env.DB.prepare("SELECT id FROM import_runs WHERE source_album_id=? AND status='running'")
+          .bind(source.sourceAlbumId).first<{ id: string }>();
+        if (owner) {
+          const previous = await readManualBatch(env.DB, owner.id);
+          if (previous?.group_id === groupId && previous.state === "preparing") {
+            await dispatchManualPreparation(env, previous, true);
+          }
+          return Response.json({ status: "already_running" }, { status: 409 });
+        }
+        throw error;
+      }
+    }
+  }
+  const accepted = existing ?? await readManualBatch(env.DB, runId);
+  if (!accepted || accepted.group_id !== groupId) return Response.json({ status: "busy" }, { status: 409 });
+  if (accepted.state === "preparing") await dispatchManualPreparation(env, accepted, existing !== null);
+  return Response.json({ status: "preparing_manual", importRunId: runId }, { status: 202 });
+}
+
+export async function manualPhotos(db: D1Database, batch: ManualBatch) {
+  return (await db.prepare("SELECT apple_photo_id,ordinal,capture_at,original_key FROM manual_upload_photos WHERE batch_id=? ORDER BY ordinal")
+    .bind(batch.id).all<ManualPhoto>()).results;
+}
+
+export function manualPreviewKey(batchId: string, ordinal: number) {
+  return `private/manual-upload/${batchId}/${ordinal}.jpg`;
+}
+
+async function selectPhotos(db: D1Database, batch: ManualBatch, source: ImageSource) {
+  const snapshot = await source.getSnapshot();
+  const photos = [...snapshot.photos].sort((a, b) => a.position - b.position);
+  if (snapshot.sourceAlbumId !== batch.album_id || new Set(photos.map(photo => photo.applePhotoId)).size !== photos.length ||
+    photos.some((photo, index) => photo.sourceAlbumId !== batch.album_id || photo.position !== index || photo.captureAt === null))
+    throw new OperationalError("manual_album_order", "Album order or photo identity is incomplete", false);
+
+  const [{ results: history }, { results: reserved }, checkpoint, held] = await Promise.all([
+    db.prepare("SELECT apple_photo_id FROM photo_assets WHERE source_album_id=?").bind(batch.album_id).all<{ apple_photo_id: string }>(),
+    db.prepare("SELECT apple_photo_id FROM manual_upload_photos WHERE album_id=?").bind(batch.album_id).all<{ apple_photo_id: string }>(),
+    db.prepare("SELECT last_position FROM import_checkpoints WHERE source_album_id=?").bind(batch.album_id).first<{ last_position: number }>(),
+    db.prepare(`SELECT 1 FROM product_groups g JOIN import_runs r ON r.id=g.import_run_id
+      WHERE r.source_album_id=? AND g.state!='succeeded'
+      AND NOT EXISTS (SELECT 1 FROM manual_upload_batches b WHERE b.import_run_id=r.id) LIMIT 1`).bind(batch.album_id).first(),
+  ]);
+  if (held) throw new OperationalError("manual_qr_history", "Resolve earlier QR imports before preparing a manual batch", false);
+  const known = new Set([...history, ...reserved].map(row => row.apple_photo_id));
+  const cutoff = manualContext(batch).importSource.cutoff;
+  const eligible = photos.filter(photo => isCaptureEligible(photo.captureAt, cutoff));
+  const candidates = eligible.filter(photo => !known.has(photo.applePhotoId));
+  const boundary = Math.max(checkpoint?.last_position ?? -1, ...eligible.filter(photo => known.has(photo.applePhotoId)).map(photo => photo.position));
+  if ((history.length && !checkpoint) || candidates.some(photo => photo.position <= boundary)) {
+    throw new OperationalError("manual_qr_history", "New photos overlap or precede earlier album history", false);
+  }
+  return candidates;
+}
+
+export async function prepareManualBatch(env: Env, batch: ManualBatch, deps: Pick<ImportServiceDeps, "imageSource" | "marker" | "assets">) {
+  if (batch.state !== "preparing") return;
+  if (!await checkManualPolicy(env, batch)) throw new OperationalError("manual_policy_changed", "Upload policy changed", false);
+  let reserved = await manualPhotos(env.DB, batch);
+  if (!reserved.length) {
+    const photos = await selectPhotos(env.DB, batch, deps.imageSource);
+    if (photos.length) {
+      await env.DB.prepare(`INSERT INTO manual_upload_photos (batch_id,album_id,apple_photo_id,ordinal,capture_at)
+        SELECT ?,?,json_extract(value,'$.applePhotoId'),CAST(key AS INTEGER),json_extract(value,'$.captureAt') FROM json_each(?)`)
+        .bind(batch.id, batch.album_id, JSON.stringify(photos.map(({ applePhotoId, captureAt }) => ({ applePhotoId, captureAt })))).run();
+      reserved = await manualPhotos(env.DB, batch);
+    }
+  }
+  if (!reserved.length) return;
+  const snapshot = await deps.imageSource.getSnapshot();
+  if (snapshot.sourceAlbumId !== batch.album_id) throw new OperationalError("manual_album_changed", "Album identity changed", false);
+  const byId = new Map(snapshot.photos.map(photo => [photo.applePhotoId, photo]));
+  let previous = -1;
+  for (const row of reserved) {
+    const photo = byId.get(row.apple_photo_id);
+    if (!photo || photo.captureAt !== row.capture_at || photo.position <= previous)
+      throw new OperationalError("manual_photo_changed", "A reserved photo is missing or changed order", false);
+    previous = photo.position;
+    if (row.original_key) continue;
+    const downloaded = await deps.imageSource.download(photo);
+    if (!downloaded.ok) throw new Error("manual_download_failed");
+    const bytes = await downloaded.arrayBuffer();
+    if (!bytes.byteLength) throw new Error("manual_download_empty");
+    if (await deps.marker.detect(bytes) !== "none")
+      throw new OperationalError("manual_mixed_qr", "Remove QR markers before scanning again", false);
+    const { r2Key } = await deps.assets.putIfAbsent(await sha256Hex(bytes), "jpg", bytes, photo.mediaType);
+    const preview = await renderAirtablePreview(env.IMAGES, new Blob([bytes]).stream());
+    const previewBytes = await preview.arrayBuffer();
+    if (!previewBytes.byteLength) throw new Error("manual_preview_empty");
+    await env.IMAGES_BUCKET.put(manualPreviewKey(batch.id, row.ordinal), previewBytes, { httpMetadata: { contentType: "image/jpeg" } });
+    await env.DB.prepare("UPDATE manual_upload_photos SET original_key=? WHERE batch_id=? AND ordinal=?")
+      .bind(r2Key, batch.id, row.ordinal).run();
+  }
+}
+
+export async function finishManualPreparation(env: Env, batch: ManualBatch, error?: string) {
+  const photos = await manualPhotos(env.DB, batch);
+  if (!error && photos.some(photo => !photo.original_key)) throw new Error("manual_preview_incomplete");
+  const state = error ? "failed" : photos.length ? "editing" : "empty";
+  const message = state === "editing"
+    ? `รูปพร้อมจัดกลุ่มแล้ว (${photos.length} รูป)\n${batch.web_origin}/upload/${batch.id}`
+    : state === "empty" ? "ไม่มีรูปใหม่สำหรับจัดกลุ่ม"
+    : `เตรียมรูปไม่สำเร็จ (${error}) เปิดชุดนี้เพื่อยกเลิกและสแกนใหม่\n${batch.web_origin}/upload/${batch.id}`;
+  const current = await loadSettingsSnapshot(env);
+  const result: TerminalResultV1 = {
+    schemaVersion: 1, kind: "import", runId: batch.import_run_id, generation: 1, notificationCycle: 1,
+    outcome: error ? "failed" : "success", messages: [{ type: "text", text: message }],
+  };
+  validateReplyMessages(result.messages);
+  const now = clock.now().toISOString();
+  const [updated, released] = await env.DB.batch([
+    env.DB.prepare("UPDATE manual_upload_batches SET state=?,error_code=? WHERE id=? AND state='preparing'")
+      .bind(state, error ?? null, batch.id),
+    env.DB.prepare(`UPDATE import_runs SET status=?,finished_at=?,failure_reason=?
+      WHERE id=? AND status='running' AND changes()=1`)
+      .bind(error ? "completed_with_failures" : "completed", now, error ?? null, batch.import_run_id),
+    ...(current.config.lineAllowedGroupIds.includes(batch.group_id)
+      ? [env.DB.prepare(`INSERT INTO line_result_outbox (result_key,group_id,result_json,created_at)
+        SELECT ?,?,?,? WHERE changes()=1
+        ON CONFLICT(result_key) DO UPDATE SET group_id=CASE
+          WHEN group_id=excluded.group_id AND result_json=excluded.result_json THEN group_id ELSE NULL END`)
+        .bind(JSON.stringify(["import", batch.import_run_id, 1, 1, "manual-preparation"]), batch.group_id, JSON.stringify(result), now)]
+      : []),
+  ]);
+  if (updated?.meta.changes !== released?.meta.changes) throw new Error("manual_run_inconsistent");
+}

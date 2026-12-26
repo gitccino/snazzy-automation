@@ -35,6 +35,8 @@ export interface Env {
   WORKFLOW_RETRY_LIMIT?: string;
   CONFIGURATION_MODE?: "legacy" | "maintenance" | "d1";
   PUBLIC_BASE_URL?: string;
+  LINE_UPLOAD_MODE?: "manual" | "qr";
+  MANUAL_UPLOAD_WEB_ORIGIN?: string;
   AIRTABLE_RECAPTURES_TABLE_ID?: string;
   ENVIRONMENT?: string;
 }

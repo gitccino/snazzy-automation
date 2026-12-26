@@ -21,6 +21,11 @@
       "entrypoint": "SettingsService",
     },
     {
+      "binding": "MANUAL_UPLOAD_SERVICE",
+      "service": "snazzy-automation-staging",
+      "entrypoint": "ManualUploadService"
+    },
+    {
       "binding": "DISPATCH_SERVICE",
       "service": "snazzy-automation-staging",
       "entrypoint": "DispatchService"
@@ -40,6 +45,11 @@
           "binding": "SETTINGS_SERVICE",
           "service": "snazzy-automation-production",
           "entrypoint": "SettingsService"
+        },
+        {
+          "binding": "MANUAL_UPLOAD_SERVICE",
+          "service": "snazzy-automation-production",
+          "entrypoint": "ManualUploadService"
         },
         {
           "binding": "DISPATCH_SERVICE",

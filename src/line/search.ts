@@ -14,7 +14,7 @@ import { docsStartCard, uploadStartCard } from "./upload-card";
 import { alreadyOutCard, searchCard, type SearchCardReply } from "./search-card";
 
 export type UploadTriggerResult =
-  | { status: "started"; importRunId: string }
+  | { status: "started" | "preparing_manual"; importRunId: string }
   | { status: "owner_review" | "checking" | "completed" | "partial"; importRunId: string }
   | {
       status:
@@ -50,6 +50,8 @@ function uploadResultReply(result: UploadTriggerResult, publicBaseUrl: string): 
   switch (result.status) {
     case "started":
       return uploadStartCard(result.importRunId, publicBaseUrl);
+    case "preparing_manual":
+      return "กำลังเตรียมรูปสำหรับจัดกลุ่ม เมื่อพร้อมแล้ว ลิงก์จะมากับข้อความถัดไปในกลุ่ม";
     case "already_running":
       return "⚠️ มีงานนำเข้ากำลังทำงานอยู่";
     case "busy":

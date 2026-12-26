@@ -10,7 +10,10 @@ export interface ImportWorkflowParams {
   replyGroupId?: string;
 }
 
-export type ImportWorkflowPayload = ImportWorkflowParams | { kind: "verification"; importRunId: string };
+export type ImportWorkflowPayload = ImportWorkflowParams
+  | { kind: "verification"; importRunId: string }
+  | { kind: "manual-prepare"; importRunId: string }
+  | { kind: "manual-apply"; importRunId: string; generation: number };
 
 export type ProductGroupState =
   | "pending"
