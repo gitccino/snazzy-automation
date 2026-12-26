@@ -7,6 +7,7 @@ import { draftSourcesValid, readLineContext, type RetainedLineMessage } from "./
 import { explicitCorrection, explicitSaleRequested, inferenceFailureFor, inferenceUnavailable, mentionedProducts, noRecording, validateInference } from "./inference-preview";
 
 const minute = 60_000;
+const currentEventSkewMs = 5000;
 const imageLimit = 5;
 const model = "claude-haiku-5-5";
 const imageTypes = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
@@ -54,10 +55,10 @@ export function inferenceMessageIds(env: Env, payload: unknown, allowed: readonl
   return refs;
 }
 
-async function getMessage(env: Env, groupId: string, messageId: string, now: number) {
+async function getMessage(env: Env, groupId: string, messageId: string, now: number, asOf: number) {
   return env.DB.prepare(`SELECT payload,sent_at,expires_at FROM line_context
     WHERE group_id=? AND message_id=? AND payload IS NOT NULL AND sent_at<=? AND expires_at>?`)
-    .bind(groupId, messageId, now, now).first<{ payload: string; sent_at: number; expires_at: number }>();
+    .bind(groupId, messageId, asOf, now).first<{ payload: string; sent_at: number; expires_at: number }>();
 }
 
 async function claim(env: Env, ref: Reference, now: number) {
@@ -101,7 +102,9 @@ async function ask(env: Env, content: unknown[], timestamp: number) {
     await response.body?.cancel();
     throw new Error("inference_provider_status");
   }
-  return JSON.parse(providerResponse.parse(await response.json()).content[0].text) as unknown;
+  const text = providerResponse.parse(await response.json()).content[0].text.trim();
+  const fenced = /^```json\r?\n([\s\S]*?)\r?\n```$/.exec(text);
+  return JSON.parse(fenced?.[1] ?? text) as unknown;
 }
 
 function stripMentions(message: RetainedLineMessage) {
@@ -122,10 +125,11 @@ function singleSaleProduct(text: string) {
 
 export async function prepareLineInference(env: Env, ref: Reference): Promise<PrivateLineReply | undefined> {
   const now = Date.now();
-  if (ref.timestamp > now || now - ref.timestamp > minute) return;
+  if (ref.timestamp - now > currentEventSkewMs || now - ref.timestamp > minute) return;
+  const contextCutoff = Math.min(now, ref.timestamp);
   const config = policy(env, (await loadSettingsSnapshot(env)).config.lineAllowedGroupIds);
   if (!config || config.group !== ref.groupId) return;
-  const stored = await getMessage(env, ref.groupId, ref.messageId, now);
+  const stored = await getMessage(env, ref.groupId, ref.messageId, now, ref.timestamp);
   if (!stored || stored.sent_at !== ref.timestamp) return;
   const current = { ...JSON.parse(stored.payload), timestamp: stored.sent_at, imageKey: null } as RetainedLineMessage;
   const userId = current.userId;
@@ -133,9 +137,9 @@ export async function prepareLineInference(env: Env, ref: Reference): Promise<Pr
     || !current.text || current.text.trimStart().startsWith("/")) return;
   const tagged = selfMention(current);
   if (!tagged && !current.quotedMessageId) return;
-  const directQuote = current.quotedMessageId ? await getMessage(env, ref.groupId, current.quotedMessageId, now) : null;
+  const directQuote = current.quotedMessageId ? await getMessage(env, ref.groupId, current.quotedMessageId, now, contextCutoff) : null;
   const link = directQuote ? previewLink.safeParse(JSON.parse(directQuote.payload)).data : undefined;
-  const quotedRow = link ? await getMessage(env, ref.groupId, link.originalId, now) : directQuote;
+  const quotedRow = link ? await getMessage(env, ref.groupId, link.originalId, now, contextCutoff) : directQuote;
   const quoted = quotedRow ? JSON.parse(quotedRow.payload) as RetainedLineMessage : undefined;
   const quotedSale = quoted?.userId && config.staff.has(quoted.userId) && quoted.type === "text" && quoted.id !== current.id
     && !quoted.text?.trimStart().startsWith("/") && selfMention(quoted)
@@ -163,7 +167,8 @@ export async function prepareLineInference(env: Env, ref: Reference): Promise<Pr
       text = `ราคาไหนคือราคาขายที่ถูกต้องของ ${saleProduct} ค่ะ\n${noRecording}`;
     } else {
       const ids = [...new Set([link ? undefined : current.quotedMessageId, followup ? original.quotedMessageId : undefined].filter((id): id is string => !!id))];
-      const rows = (await Promise.all((ids.length ? ids : [undefined]).map(id => readLineContext(env.DB, ref.groupId, id, now, current.timestamp)))).flat();
+      const rows = (await Promise.all((ids.length ? ids : [undefined]).map(id =>
+        readLineContext(env.DB, ref.groupId, id, now, contextCutoff)))).flat();
       const selected = [...new Map([...rows, current].map(item => [item.id, item])).values()]
         .filter(item => !!item.userId && config.staff.has(item.userId));
       const priority = (id: string) => ids.includes(id) ? ids.indexOf(id) : ids.length;

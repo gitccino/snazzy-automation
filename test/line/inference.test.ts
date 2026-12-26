@@ -210,6 +210,52 @@ it("asks about a competing amount, but accepts an explicit correction of the sam
   expect(JSON.parse(link!)).toEqual({ type: "inference-preview", originalId: "original", sourceIds: ["original"] });
 });
 
+it.each([-2000, 2000, 5000, 5001, -60_001])("bounds signed event skew and staleness at %i ms", async offset => {
+  const h = setup();
+  const now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  try {
+    await h.replay(
+      lineEvent("after-event", text("A9999 ขายแล้ว 99900"), requester, group, now + offset + 1),
+      lineEvent("future-quote", text("A5678 ขายแล้ว 80000"), requester, group, now + 1),
+      lineEvent("current-" + offset, tag("A1234 ขายแล้ว 15900", "future-quote"), requester, group, now + offset),
+    );
+    if (Math.abs(offset) <= 5000) {
+      expect(h.anthropic).toHaveBeenCalledOnce();
+      const context = modelContext(h.anthropic.mock.calls[0]![0]);
+      expect(context.messages).toEqual([expect.objectContaining({ current: true, text: "A1234 ขายแล้ว 15900" })]);
+      expect(h.replies[0]?.messages[0]?.text).toContain("/soldout · A-1234 · ฿15,900");
+    } else {
+      expect(h.anthropic).not.toHaveBeenCalled();
+      expect(h.replies).toHaveLength(0);
+    }
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it.each([
+  { format: "plain JSON", wrap: (json: string) => json, stop: "end_turn", accepted: true },
+  { format: "fenced JSON", wrap: (json: string) => "```json\n" + json + "\n```", stop: "end_turn", accepted: true },
+  { format: "leading prose", wrap: (json: string) => "Result: " + json, stop: "end_turn", accepted: false },
+  { format: "trailing prose", wrap: (json: string) => "```json\n" + json + "\n```\nDone", stop: "end_turn", accepted: false },
+  { format: "multiple objects", wrap: (json: string) => json + json, stop: "end_turn", accepted: false },
+  { format: "incomplete fence", wrap: (json: string) => "```json\n" + json, stop: "end_turn", accepted: false },
+  { format: "truncated JSON", wrap: (json: string) => json.slice(0, -1), stop: "end_turn", accepted: false },
+  { format: "token limit", wrap: (json: string) => json, stop: "max_tokens", accepted: false },
+])("validates model framing for $format", async ({ format, wrap, stop, accepted }) => {
+  const h = setup();
+  h.anthropic.mockImplementationOnce(body => Response.json({
+    stop_reason: stop,
+    content: [{ type: "text", text: wrap(JSON.stringify({ actions: [sale(modelContext(body), 15900)], question: null })) }],
+  }));
+  await h.replay(lineEvent("framing-" + format, tag("A1234 ขายแล้ว 15900")));
+  expect(h.anthropic).toHaveBeenCalledOnce();
+  expect(h.replies[0]?.messages[0]?.text).toContain(noRecording);
+  expect(h.replies[0]?.messages[0]?.text).toContain(accepted ? "/soldout · A-1234 · ฿15,900" : "ตอนนี้อ่านคำขอไม่ได้ค่ะ");
+  if (!accepted) expect(h.replies[0]?.messages[0]?.text).not.toContain("฿15,900");
+});
+
 it("fails safely on provider error and never retries or routes elsewhere", async () => {
   const h = setup();
   h.anthropic.mockResolvedValueOnce(new Response("private provider error", { status: 503 }));
