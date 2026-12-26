@@ -46,7 +46,7 @@ const labels = { productId: "รหัสสินค้า", price: "ราค�
 const release = /ปลด|ยกเลิก|เลิกจอง|คืนสถานะ|กลับเข้า/i;
 export const explicitSale = /ขายแล้ว|ลงขาย|ขายได้|ขายไปแล้ว|(?:ตัวนี้|A-?\d+)\s*ขาย\s*\d/i;
 export const explicitCorrection = /(?:ราคา(?:เมื่อกี้|เดิม)?ผิด|(?:แก้|เปลี่ยน)ราคา|ราคาที่ถูก|ขอแก้)/i;
-const hypothetical = /ถ้า|สมมติ|หรือไม่|ได้ไหม|ได้มั้ย|ได้หรือเปล่า|\?/;
+export const hypothetical = /ถ้า|สมมติ|หรือไม่|ได้ไหม|ได้มั้ย|ได้หรือเปล่า|\?/;
 const intentText = {
   search: /หา|ค้น|เช็ก|เช็ค|ดู(?:รหัส|สินค้า|ข้อมูล)/,
   "mess-overview": /(?:คิว|รายการ|ตาราง|ดู|กี่).*แมส|แมส.*(?:คิว|รายการ|ตาราง|กี่)/,
@@ -60,20 +60,23 @@ const intentText = {
   pickup: /รับเอง|รับสินค้าเอง|มารับ|นัดรับ/,
 } satisfies Record<keyof typeof actions, RegExp>;
 const deposit = /มัดจำ|เงินจอง|ยอดจอง|deposit/i;
-const numeric = (text: string) => Array.from(text.matchAll(/(?<![\d.,])(?:\d{1,3}(?:,\d{3})+|\d+)(?![\d.,])/g), match => Number(match[0].replaceAll(",", "")));
+const numeric = (text: string) => Array.from(text.matchAll(/(?<![\d.,+−-])(?:\d{1,3}(?:,\d{3})+|\d+)(?![\d.,])/g), match => Number(match[0].replaceAll(",", "")));
 
 export function mentionedProducts(text: string): string[] {
-  return [...new Set(Array.from(text.matchAll(/(?<![\p{L}\p{N}])A-?([1-9]\d{0,14})(?![\dA-Za-z])/giu), match => `A-${match[1]}`))];
+  return [...new Set(Array.from(text.matchAll(/(?<![A-Za-z0-9])A-?([1-9]\d{0,14})(?![\dA-Za-z])/giu), match => `A-${match[1]}`))];
 }
 
 function hasSalePrice(price: number, texts: string[]) {
-  const prices = texts.flatMap(text => text.split(/\n/).flatMap(line => {
-    if (!explicitSale.test(line) || hypothetical.test(line)) return [];
-    if (deposit.test(line)) {
-      return Array.from(line.matchAll(/ราคาขาย\s*[:=]?\s*((?:\d{1,3}(?:,\d{3})+|\d+))(?![\d.,])/g), match => Number(match[1]!.replaceAll(",", "")));
-    }
-    return numeric(line.replace(/A-?[1-9]\d*|\d{1,2}[:.]\d{2}|\d{1,2}\s*(?:โมง|ทุ่ม)/gi, ""));
-  }));
+  const labeledPrices = (text: string) => Array.from(text.matchAll(/ราคาขาย\s*[:=]?\s*((?:\d{1,3}(?:,\d{3})+|\d+))(?![\d.,])/g), match => Number(match[1]!.replaceAll(",", "")));
+  if (texts.some(text => deposit.test(text) && !labeledPrices(text).includes(price)
+    && text.split(/\n/).some(line => deposit.test(line) && numeric(line.replace(/A-?[1-9]\d*/gi, "")).includes(price)))) return false;
+  const prices = texts.flatMap(text => {
+    if (!explicitSale.test(text) || hypothetical.test(text)) return [];
+    const labeled = labeledPrices(text);
+    if (deposit.test(text) || labeled.length) return labeled;
+    return text.split(/\n/).filter(line => explicitSale.test(line)).flatMap(line =>
+      numeric(line.replace(/A-?[1-9]\d*|\d{1,2}[:.]\d{2}|\d{1,2}\s*(?:โมง|ทุ่ม)/gi, "")));
+  });
   return prices.length > 0 && prices.every(amount => amount === price);
 }
 
@@ -156,10 +159,11 @@ function describe(action: PreviewAction, today: string) {
   return lines.join(" · ");
 }
 
-export function validateInference(value: unknown, sources: readonly InferenceSource[], timestamp: number): InferencePreview {
+export function validateInference(value: unknown, sources: readonly InferenceSource[], timestamp: number, primary?: InferenceSource | null): InferencePreview {
   const parsed = envelope.safeParse(value);
   if (!parsed.success) return { actions: [], sourceIds: [], text: inferenceUnavailable };
   const today = bangkokDay(timestamp);
+  const primaryText = primary?.text ?? "";
   const byAlias = new Map(sources.map(source => [source.alias, source]));
   const sourceIds = new Set<string>();
   const accepted: PreviewAction[] = [];
@@ -172,19 +176,25 @@ export function validateInference(value: unknown, sources: readonly InferenceSou
     const label = candidate.safeParse(item).data?.intent;
     const action = label ? actions[label].safeParse(item).data : undefined;
     const evidence = action && resolve(action.sourceRefs);
-    if (!action || !evidence) {
+    if (!action || !evidence || (primary && !action.sourceRefs.includes(primary.alias))) {
       const manual = label ?? (typeof item === "object" && item !== null && "intent" in item ? unsupported.safeParse(item.intent).data : undefined);
       const guidance = label === "mess" && !action ? "กรุณาระบุรหัสสินค้าและเวลาส่งแมสใหม่ค่ะ" : "กรุณาระบุข้อมูลใหม่";
       lines.push(manual ? `ตรวจสอบ /${manual} ไม่ได้ค่ะ ${guidance} หรือใช้ /${manual} ด้วยตนเอง` : "มีคำขอที่ตรวจสอบไม่ได้ค่ะ กรุณาระบุคำสั่งใหม่");
       continue;
     }
     const texts = evidence.flatMap(source => source.text ?? []);
-    if (!texts.some(text => !hypothetical.test(text) && intentText[action.intent].test(text))) {
+    if ((primary !== undefined && (hypothetical.test(primaryText) || !intentText[action.intent].test(primaryText)))
+      || !texts.some(text => !hypothetical.test(text) && intentText[action.intent].test(text))) {
       lines.push(`ต้องการใช้ /${action.intent} จริงไหมคะ?`);
       continue;
     }
     evidence.forEach(source => sourceIds.add(source.messageId));
     const missing = validateAction(action, texts, today);
+    if (primaryText && "status" in action.inputs && action.inputs.status && !missing.includes(labels.status)
+      && (release.test(primaryText) !== (action.inputs.status === "release") || /(?:ไม่|อย่า)\s*(?:ปลด|ยกเลิก)/.test(primaryText))) missing.push(labels.status);
+    const anchoredProducts = primaryText ? mentionedProducts(primaryText) : [];
+    if (anchoredProducts.length && "productId" in action.inputs && action.inputs.productId
+      && !anchoredProducts.includes(action.inputs.productId) && !missing.includes(labels.productId)) missing.push(labels.productId);
     const preview = { ...action, inputs: { ...action.inputs }, missing } as PreviewAction;
     for (const [key, label] of Object.entries({ ...labels, page: "เลขหน้า", date: "วันที่รายงาน" })) {
       if (missing.includes(label)) delete (preview.inputs as Record<string, unknown>)[key];
@@ -196,7 +206,9 @@ export function validateInference(value: unknown, sources: readonly InferenceSou
   if (question?.kind === "request") lines.push("ต้องการให้ช่วยทำรายการอะไรคะ?");
   else if (question) {
     const evidence = resolve(question.sourceRefs);
-    if (evidence?.some(source => mentionedProducts(source.text ?? "").includes(question.productId))) {
+    const primaryProducts = mentionedProducts(primaryText);
+    if (evidence?.some(source => mentionedProducts(source.text ?? "").includes(question.productId))
+      && !hypothetical.test(primaryText) && (!primaryProducts.length || primaryProducts.includes(question.productId))) {
       evidence.forEach(source => sourceIds.add(source.messageId));
       lines.push(question.kind === "sale-or-reserve" ? `ต้องการลงขายหรือลงจอง ${question.productId} คะ?` : `ขอราคาขายที่ถูกต้องของ ${question.productId} อีกครั้งค่ะ`);
     } else lines.push("ขอรายละเอียดเพิ่มเติมอีกครั้งค่ะ");

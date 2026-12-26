@@ -52,10 +52,11 @@ const contextEvent = z.discriminatedUnion("type", [
   }),
 ]);
 
-type Message = Extract<
+type LineContextMessage = Extract<
   z.infer<typeof contextEvent>,
   { type: "message" }
 >["message"];
+export type RetainedLineMessage = LineContextMessage & { userId?: string; timestamp: number; imageKey: string | null };
 type Stored = {
   message_id: string;
   group_id: string;
@@ -235,20 +236,23 @@ export async function readLineContext(
   group: string,
   quote?: string,
   now = Date.now(),
+  asOf = now,
 ) {
   const rows = await db
     .prepare(
       `WITH recent AS (
     SELECT rowid AS sequence, * FROM line_context WHERE group_id=? AND payload IS NOT NULL AND sent_at>=?
-      AND sent_at<=? ORDER BY sent_at DESC, rowid DESC LIMIT 30
+      AND sent_at<=? AND expires_at>? AND json_extract(payload, '$.type') != 'inference-preview'
+      ORDER BY sent_at DESC, rowid DESC LIMIT 30
     ) SELECT * FROM recent UNION SELECT rowid AS sequence, * FROM line_context
       WHERE group_id=? AND message_id=? AND payload IS NOT NULL AND expires_at>? AND sent_at<=?
+        AND json_extract(payload, '$.type') != 'inference-preview'
       ORDER BY sent_at ASC, sequence ASC`,
     )
-    .bind(group, now - 2 * hour, now, group, quote ?? null, now, now)
+    .bind(group, asOf - 2 * hour, asOf, now, group, quote ?? null, now, asOf)
     .all<Row>();
-  return rows.results.map((row) => ({
-    ...(JSON.parse(row.payload) as Message & { userId?: string }),
+  return rows.results.map((row): RetainedLineMessage => ({
+    ...(JSON.parse(row.payload) as LineContextMessage & { userId?: string }),
     timestamp: row.sent_at,
     imageKey: row.retry_at === null ? row.image_key : null,
   }));

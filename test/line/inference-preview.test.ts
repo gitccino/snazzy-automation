@@ -69,3 +69,14 @@ describe("untrusted output", () => {
     expect(result.text).not.toContain("A-9999");
   });
 });
+
+it("never previews the opposite inventory status or borrows a deposit price from another source", () => {
+  const primary = { alias: "s1", messageId: "original", text: "ปลดจอง A1234" };
+  const status = validateInference({ actions: [action("reserve", { productId: "A1234", status: "set" })], question: null }, [primary], timestamp, primary);
+  expect(status.actions).toMatchObject([{ inputs: { productId: "A-1234" }, missing: ["สถานะที่ต้องการ"] }]);
+  const deposit = { ...primary, text: "A1234 ขายแล้ว\nมัดจำ 2000" };
+  const previousSale = { alias: "s2", messageId: "previous", text: "A1234 ขายแล้ว 2000" };
+  const sale = validateInference({ actions: [action("soldout", { productId: "A1234", price: 2000 }, ["s1", "s2"])], question: null }, [deposit, previousSale], timestamp, deposit);
+  expect(sale.actions).toMatchObject([{ inputs: { productId: "A-1234" }, missing: ["ราคาขาย"] }]);
+  expect(sale.text).not.toContain("฿2,000");
+});

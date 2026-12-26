@@ -37,4 +37,7 @@ export interface Env {
   PUBLIC_BASE_URL?: string;
   AIRTABLE_RECAPTURES_TABLE_ID?: string;
   ENVIRONMENT?: string;
+  LINE_INFERENCE_ENABLED?: string;
+  LINE_INFERENCE_GROUP_ID?: string;
+  LINE_INFERENCE_STAFF_IDS?: string;
 }
