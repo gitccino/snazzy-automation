@@ -1,4 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
+import type { WorkflowStep } from "cloudflare:workers";
+import { LineCommandWorkflow } from "../../src/line/command-workflow";
+import { createLineReplyRepository } from "../../src/db/line-reply-repository";
 import type { Env } from "../../src/env";
 import { handleLineRoute } from "../../src/routes/line";
 import { noRecording } from "../../src/line/inference-preview";
@@ -39,16 +42,20 @@ function setup(overrides: Partial<Env> = {}) {
   const tasks: Promise<unknown>[] = [];
   const ctx = { waitUntil: (task: Promise<unknown>) => tasks.push(task) } as unknown as ExecutionContext;
   const anthropic = vi.fn((body: ModelRequest): Response | Promise<Response> => modelReply({ actions: [sale(modelContext(body), 15900)], question: null }));
-  const pushed: { to: string; messages: { text: string; type: string }[] }[] = [];
+  const replies: { replyToken: string; messages: { text: string; type: string }[] }[] = [];
+  const lineReply = vi.fn((_: unknown) => Response.json({
+    sentMessages: [{ id: `bot-${replies.length}` }],
+  }, { headers: { "x-line-request-id": "synthetic-receipt" } }));
   const provider = vi.fn(async (url: string, init: RequestInit) => {
     if (url === "https://api.anthropic.com/v1/messages") return anthropic(JSON.parse(String(init.body)));
     if (url.startsWith("https://api-data.line.me/")) {
       const id = url.split("/").at(-2)!;
       return new Response(id, { headers: { "content-type": "image/jpeg" } });
     }
-    if (url === "https://api.line.me/v2/bot/message/push") {
-      pushed.push(JSON.parse(String(init.body)));
-      return Response.json({ sentMessages: [{ id: `bot-${pushed.length}` }] });
+    if (url === "https://api.line.me/v2/bot/message/reply") {
+      const reply = JSON.parse(String(init.body));
+      replies.push(reply);
+      return lineReply(reply);
     }
     throw new Error(`Unexpected mock target ${url}`);
   });
@@ -61,12 +68,27 @@ function setup(overrides: Partial<Env> = {}) {
     return handleLineRoute(new Request("https://worker/line/webhook", { method: "POST", body, headers: { "x-line-signature": signed ? signature : "bad" } }), env, ctx);
   }
   async function finish() { await Promise.all(tasks.splice(0)); }
+  const stepResults: unknown[] = [];
+  const step = { do: async (_name: string, options: unknown, callback?: () => Promise<unknown>) => {
+    const result = await (callback ?? options as () => Promise<unknown>)();
+    stepResults.push(result);
+    return result;
+  } } as unknown as WorkflowStep;
+  let batchOffset = 0;
   async function replay(...events: unknown[]) {
     expect((await webhook(events)).status).toBe(200);
     await finish();
+    for (const [batch] of createBatch.mock.calls.slice(batchOffset)) {
+      for (const item of batch) {
+        if (item.params?.event.type !== "queue-trigger") continue;
+        await LineCommandWorkflow.prototype.run.call({ env } as unknown as LineCommandWorkflow,
+          { payload: item.params, instanceId: item.id!, timestamp: new Date(), workflowName: "line-command" }, step);
+      }
+    }
+    batchOffset = createBatch.mock.calls.length;
   }
   const queuePayload = () => createBatch.mock.calls.flatMap(([batch]) => batch.map(item => item.params));
-  return { env, anthropic, pushed, provider, webhook, finish, replay, queuePayload };
+  return { env, anthropic, replies, lineReply, provider, stepResults, webhook, finish, replay, queuePayload };
 }
 
 afterEach(async () => {
@@ -87,6 +109,11 @@ it("previews a signed sale and messenger request once, keeping the ordinary queu
   const event = lineEvent("tag", tag(input));
   expect((await h.webhook([event], false)).status).toBe(401);
   expect(h.anthropic).not.toHaveBeenCalled();
+  const queue = createLineReplyRepository(h.env.DB, { now: () => new Date() });
+  const queued = { type: "text" as const, text: "Synthetic job result" };
+  await queue.enqueueResult({ resultKey: "job", groupId: group, result: {
+    schemaVersion: 1, kind: "import", runId: "job", generation: 1, notificationCycle: 1, outcome: "success", messages: [queued],
+  } });
   await h.replay(event, event);
   await h.replay(event);
   expect(h.anthropic).toHaveBeenCalledOnce();
@@ -94,10 +121,19 @@ it("previews a signed sale and messenger request once, keeping the ordinary queu
   expect(wire.model).toBe("claude-haiku-5-5");
   expect(wire.messages[0].content.filter(block => block.type === "image")).toHaveLength(0);
   expect(JSON.stringify(wire)).not.toContain(requester);
-  expect(h.pushed).toEqual([{ to: group, messages: [{ type: "text", text: expect.stringContaining(noRecording) }] }]);
-  expect(h.pushed[0]?.messages[0]?.text).toMatch(/\/soldout · A-1234 · ฿15,900\n\/mess · A-1234 · \d{4}-\d{2}-\d{2} 14:00/);
+  expect(h.replies).toEqual([{ replyToken: "reply-tag", messages: [{ type: "text", text: expect.stringContaining(noRecording) }, queued] }]);
+  expect(h.provider.mock.calls.map(([url]) => url)).toEqual([
+    "https://api.anthropic.com/v1/messages", "https://api.line.me/v2/bot/message/reply",
+  ]);
+  expect(await queue.head(group)).toBeNull();
+  expect(await h.env.DB.prepare("SELECT phase, request_id, messages_json FROM line_reply_dispatches WHERE event_id='evt-tag'").first())
+    .toEqual({ phase: "accepted", request_id: "synthetic-receipt", messages_json: JSON.stringify([queued]) });
+  expect(JSON.stringify(h.stepResults)).not.toContain(h.replies[0]!.messages[0]!.text);
+  expect(h.replies[0]?.messages[0]?.text).toMatch(/\/soldout · A-1234 · ฿15,900\n\/mess · A-1234 · \d{4}-\d{2}-\d{2} 14:00/);
   expect(h.queuePayload()[0]?.event).toMatchObject({ type: "queue-trigger", replyToken: "reply-tag" });
+  expect(h.queuePayload()[0]?.inferenceMessageId).toBe("tag");
   expect(JSON.stringify(h.queuePayload())).not.toContain(input);
+  expect(JSON.stringify(h.queuePayload())).not.toContain(requester);
   expect(await h.env.DB.prepare("SELECT COUNT(*) AS n FROM pending_line_commands").first("n")).toBe(0);
   expect(await h.env.DB.prepare("SELECT COUNT(*) AS n FROM line_event_replies").first("n")).toBe(0);
 });
@@ -109,8 +145,9 @@ it.each([
   const h = setup(overrides);
   await h.replay(lineEvent("blocked", tag("A1234 ขายแล้ว 15900")));
   expect(h.anthropic).not.toHaveBeenCalled();
-  expect(h.pushed).toHaveLength(0);
+  expect(h.replies).toHaveLength(0);
   expect(h.queuePayload()).toHaveLength(1);
+  expect(h.queuePayload()[0]?.inferenceMessageId).toBeUndefined();
 });
 
 it("bypasses inference for manual slash, plain handles, all-mentions, unknown users and other groups", async () => {
@@ -124,7 +161,7 @@ it("bypasses inference for manual slash, plain handles, all-mentions, unknown us
     lineEvent("other-group", tag("A1234 ขายแล้ว 15900"), requester, otherGroup),
   );
   expect(h.anthropic).not.toHaveBeenCalled();
-  expect(h.pushed).toHaveLength(0);
+  expect(h.replies).toHaveLength(0);
   expect(h.queuePayload().find(item => item?.event.webhookEventId === "evt-manual")?.event).toMatchObject({ type: "message", message: { text: "/reserve A1234" } });
 });
 
@@ -151,7 +188,7 @@ it("asks about a competing amount, but accepts an explicit correction of the sam
   const h = setup();
   await h.replay(lineEvent("original", tag("A1234 ขายแล้ว 15900")));
   await h.replay(lineEvent("bare", text("16900", { quotedMessageId: "bot-1" }), colleague));
-  expect(h.pushed[1]?.messages[0]?.text).toContain("ราคาไหนคือราคาขายที่ถูกต้องของ A-1234");
+  expect(h.replies[1]?.messages[0]?.text).toContain("ราคาไหนคือราคาขายที่ถูกต้องของ A-1234");
   expect(h.anthropic).toHaveBeenCalledOnce();
   await h.replay(lineEvent("unrelated", text("วันนี้กินข้าวอะไร", { quotedMessageId: "bot-1" }), colleague));
   await h.replay(lineEvent("wrong-item", text("A2345 ขาย 16900 ราคาเมื่อกี้ผิด", { quotedMessageId: "bot-1" }), colleague));
@@ -167,7 +204,7 @@ it("asks about a competing amount, but accepts an explicit correction of the sam
   await h.replay(...Array.from({ length: 5 }, (_, index) => lineEvent(`image-${index}`, { type: "image" }, requester)));
   await h.replay(lineEvent("correct", text("ตัวนี้ขาย 16900 นะ ราคาเมื่อกี้ผิด", { quotedMessageId: "bot-1" }), colleague));
   expect(h.anthropic).toHaveBeenCalledTimes(2);
-  expect(h.pushed[2]?.messages[0]?.text).toContain("/soldout · A-1234 · ฿16,900");
+  expect(h.replies[2]?.messages[0]?.text).toContain("/soldout · A-1234 · ฿16,900");
   const link = await h.env.DB.prepare("SELECT payload FROM line_context WHERE group_id=? AND message_id='bot-1'").bind(group).first<string>("payload");
   expect(JSON.parse(link!)).toEqual({ type: "inference-preview", originalId: "original", sourceIds: ["original"] });
 });
@@ -177,7 +214,7 @@ it("fails safely on provider error and never retries or routes elsewhere", async
   h.anthropic.mockResolvedValueOnce(new Response("private provider error", { status: 503 }));
   await h.replay(lineEvent("failure", tag("A1234 ขายแล้ว 15900")));
   expect(h.anthropic).toHaveBeenCalledOnce();
-  expect(h.pushed[0]?.messages[0]?.text).toMatch(/ตอนนี้อ่านคำขอไม่ได้.*\nยังไม่มีการบันทึกข้อมูล/);
+  expect(h.replies[0]?.messages[0]?.text).toMatch(/ตอนนี้อ่านคำขอไม่ได้.*\nยังไม่มีการบันทึกข้อมูล/);
   expect(h.provider).toHaveBeenCalledTimes(2);
 });
 
@@ -189,7 +226,7 @@ it("suppresses the reply if the request is unsent during the model call", async 
   });
   await h.replay(lineEvent("gone", tag("A1234 ขายแล้ว 15900")));
   expect(h.anthropic).toHaveBeenCalledOnce();
-  expect(h.pushed).toHaveLength(0);
+  expect(h.replies).toHaveLength(0);
   expect((await readLineContext(h.env.DB, group)).find(message => message.id === "gone")).toBeUndefined();
 });
 
@@ -203,10 +240,10 @@ it("replays Thai ambiguity and refuses an unsupported completion based on an ear
     return modelReply({ actions: [proposal("soldout", { productId: "A1234", price: 15900 }, [old.alias])], question: { kind: "sale-or-reserve", productId: "A1234", sourceRefs: [current.alias] } });
   });
   await h.replay(lineEvent("unclear", tag("A1234 ลูกค้าเอาค่ะ 15900")));
-  expect(h.pushed[0]?.messages[0]?.text).toContain("ต้องการลงขายหรือลงจอง A-1234 คะ?");
-  expect(h.pushed[0]?.messages[0]?.text).not.toContain("฿15,900");
+  expect(h.replies[0]?.messages[0]?.text).toContain("ต้องการลงขายหรือลงจอง A-1234 คะ?");
+  expect(h.replies[0]?.messages[0]?.text).not.toContain("฿15,900");
   await h.replay(lineEvent("hypothetical", tag("ถ้า A1234 ขายแล้ว 15900 ได้ไหม?")));
-  expect(h.pushed[1]?.messages[0]?.text).not.toContain("฿15,900");
+  expect(h.replies[1]?.messages[0]?.text).not.toContain("฿15,900");
 });
 
 it("deduplicates a recent quoted image and ignores an older image kept in a different group", async () => {
@@ -230,6 +267,44 @@ it("rechecks quoted evidence on model return and sends only a safe fallback if t
     return modelReply({ actions: [proposal("soldout", { productId: "A1234", price: 15900 }, [quoted.alias])], question: null });
   });
   await h.replay(lineEvent("still-here", tag("", "quote")));
-  expect(h.pushed[0]?.messages[0]?.text).toContain("ตอนนี้อ่านคำขอไม่ได้");
-  expect(h.pushed[0]?.messages[0]?.text).not.toContain("฿15,900");
+  expect(h.replies[0]?.messages[0]?.text).toContain("ตอนนี้อ่านคำขอไม่ได้");
+  expect(h.replies[0]?.messages[0]?.text).not.toContain("฿15,900");
+});
+
+
+it("retains a rejected queued result for the next ordinary message without replaying the preview", async () => {
+  const h = setup();
+  const queue = createLineReplyRepository(h.env.DB, { now: () => new Date() });
+  const messages = [{ type: "text" as const, text: "Pending synthetic result" }];
+  await queue.enqueueResult({ resultKey: "retry", groupId: group, result: {
+    schemaVersion: 1, kind: "import", runId: "retry", generation: 1, notificationCycle: 1, outcome: "success", messages,
+  } });
+  h.lineReply.mockReturnValueOnce(Response.json({ message: "Invalid reply token" }, { status: 400 }));
+  const first = lineEvent("rejected", tag("A1234 ขายแล้ว 15900"));
+  await h.replay(first);
+  expect(h.replies[0]?.messages).toHaveLength(2);
+  expect((await queue.head(group))?.state).toBe("pending");
+  await h.replay(first, lineEvent("new-token", text("ข้อความทั่วไป")));
+  expect(h.anthropic).toHaveBeenCalledOnce();
+  expect(h.replies).toHaveLength(2);
+  expect(h.replies[1]).toEqual({ replyToken: "reply-new-token", messages });
+  expect(await queue.head(group)).toBeNull();
+});
+
+it("holds the queued result if the group is removed during inference", async () => {
+  const h = setup();
+  const queue = createLineReplyRepository(h.env.DB, { now: () => new Date() });
+  await queue.enqueueResult({ resultKey: "removed", groupId: group, result: {
+    schemaVersion: 1, kind: "import", runId: "removed", generation: 1, notificationCycle: 1,
+    outcome: "success", messages: [{ type: "text", text: "Same group only" }],
+  } });
+  h.anthropic.mockImplementationOnce(body => {
+    h.env.APP_CONFIG_JSON = JSON.stringify({ ...JSON.parse(h.env.APP_CONFIG_JSON), LINE_ALLOWED_GROUP_ID: otherGroup });
+    return modelReply({ actions: [sale(modelContext(body), 15900)], question: null });
+  });
+  await h.replay(lineEvent("removed", tag("A1234 ขายแล้ว 15900")));
+  await h.replay(lineEvent("new-group", text("ข้อความทั่วไป"), requester, otherGroup));
+  expect(h.anthropic).toHaveBeenCalledOnce();
+  expect(h.replies).toHaveLength(0);
+  expect((await queue.head(group))?.state).toBe("pending");
 });

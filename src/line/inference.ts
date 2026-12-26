@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { Env } from "../env";
-import type { LineIngressEvent } from "./types";
+import type { PrivateLineReply } from "./reply-delivery";
 import { bangkokDay } from "../messenger/parser";
 import { loadSettingsSnapshot } from "../settings/runtime";
 import { draftSourcesValid, readLineContext, type RetainedLineMessage } from "./context";
@@ -20,9 +20,7 @@ const trigger = z.object({
 });
 const previewLink = z.strictObject({ type: z.literal("inference-preview"), originalId: z.string().min(1), sourceIds: z.array(z.string().min(1)).min(1).max(32) });
 const providerResponse = z.object({ stop_reason: z.literal("end_turn"), content: z.tuple([z.object({ type: z.literal("text"), text: z.string().max(16_384) })]) });
-const pushResponse = z.object({ sentMessages: z.tuple([z.object({ id: z.string().min(1) })]) });
-
-type Reference = { groupId: string; userId: string; messageId: string; timestamp: number };
+type Reference = { groupId: string; messageId: string; timestamp: number };
 
 function policy(env: Env, allowed: readonly string[]) {
   const group = env.LINE_INFERENCE_GROUP_ID;
@@ -41,20 +39,19 @@ function selfMention(message: { text?: string; mention?: { mentionees: unknown[]
   }) ?? false;
 }
 
-export function enqueueLineInference(env: Env, payload: unknown, allowed: readonly string[], queued: readonly LineIngressEvent[], ctx: ExecutionContext) {
+export function inferenceMessageIds(env: Env, payload: unknown, allowed: readonly string[]) {
+  const refs = new Map<string, string>();
   const config = policy(env, allowed);
-  if (!config) return;
-  const queueEventIds = new Set(queued.filter(event => event.type === "queue-trigger").map(event => event.webhookEventId));
+  if (!config) return refs;
   const { events } = z.object({ events: z.array(z.unknown()) }).parse(payload);
   for (const raw of events) {
     const event = trigger.safeParse(raw).data;
-    if (!event || !queueEventIds.has(event.webhookEventId) || event.source.groupId !== config.group
-      || !config.staff.has(event.source.userId) || event.message.text.trimStart().startsWith("/")
+    if (!event || event.source.groupId !== config.group || !config.staff.has(event.source.userId)
+      || event.message.text.trimStart().startsWith("/")
       || !(selfMention(event.message) || event.message.quotedMessageId)) continue;
-    const ref = { ...event.source, messageId: event.message.id, timestamp: event.timestamp };
-    // A push keeps the single-use reply token available to the existing queue workflow.
-    ctx.waitUntil(runLineInference(env, ref).catch(() => undefined));
+    refs.set(event.webhookEventId, event.message.id);
   }
+  return refs;
 }
 
 async function getMessage(env: Env, groupId: string, messageId: string, now: number) {
@@ -97,7 +94,7 @@ async function ask(env: Env, content: unknown[], timestamp: number) {
     method: "POST",
     headers: { "x-api-key": env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" },
     body: JSON.stringify({ model, max_tokens: 1800, system: `${prompt}\nBangkok date: ${bangkokDay(timestamp)}.`, messages: [{ role: "user", content }] }),
-    redirect: "error",
+    redirect: "manual",
     signal: AbortSignal.timeout(15_000),
   });
   if (!response.ok) {
@@ -105,21 +102,6 @@ async function ask(env: Env, content: unknown[], timestamp: number) {
     throw new Error("inference_provider_status");
   }
   return JSON.parse(providerResponse.parse(await response.json()).content[0].text) as unknown;
-}
-
-async function sendPreview(env: Env, group: string, text: string) {
-  const response = await fetch("https://api.line.me/v2/bot/message/push", {
-    method: "POST",
-    headers: { Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}`, "content-type": "application/json" },
-    body: JSON.stringify({ to: group, messages: [{ type: "text", text }] }),
-    redirect: "error",
-    signal: AbortSignal.timeout(5_000),
-  });
-  if (!response.ok) {
-    await response.body?.cancel();
-    return undefined;
-  }
-  return pushResponse.safeParse(await response.json()).data?.sentMessages[0].id;
 }
 
 function stripMentions(message: RetainedLineMessage) {
@@ -130,15 +112,17 @@ function stripMentions(message: RetainedLineMessage) {
     && offset >= range.index && offset < range.index + range.length) ? " " : char).join("").trim();
 }
 
-async function runLineInference(env: Env, ref: Reference) {
+export async function prepareLineInference(env: Env, ref: Reference): Promise<PrivateLineReply | undefined> {
   const now = Date.now();
   if (ref.timestamp > now || now - ref.timestamp > minute) return;
   const config = policy(env, (await loadSettingsSnapshot(env)).config.lineAllowedGroupIds);
-  if (!config || config.group !== ref.groupId || !config.staff.has(ref.userId)) return;
+  if (!config || config.group !== ref.groupId) return;
   const stored = await getMessage(env, ref.groupId, ref.messageId, now);
   if (!stored || stored.sent_at !== ref.timestamp) return;
   const current = { ...JSON.parse(stored.payload), timestamp: stored.sent_at, imageKey: null } as RetainedLineMessage;
-  if (current.type !== "text" || current.userId !== ref.userId || !current.text || current.text.trimStart().startsWith("/")) return;
+  const userId = current.userId;
+  if (current.type !== "text" || current.id !== ref.messageId || !userId || !config.staff.has(userId)
+    || !current.text || current.text.trimStart().startsWith("/")) return;
   const tagged = selfMention(current);
   if (!tagged && !current.quotedMessageId) return;
   const directQuote = current.quotedMessageId ? await getMessage(env, ref.groupId, current.quotedMessageId, now) : null;
@@ -225,17 +209,23 @@ async function runLineInference(env: Env, ref: Reference) {
   } catch {
     sourceIds = [...new Set(required)];
   }
-  const live = policy(env, (await loadSettingsSnapshot(env)).config.lineAllowedGroupIds);
-  if (!live || live.group !== ref.groupId || !live.staff.has(ref.userId) || !live.staff.has(original.userId)) return;
   if (!await valid(sourceIds)) {
     if (!await valid([current.id])) return;
     text = inferenceUnavailable;
     canLink = false;
+    sourceIds = [current.id];
   }
-  const botMessageId = await sendPreview(env, ref.groupId, text);
-  if (botMessageId && canLink) {
-    await env.DB.prepare(`INSERT OR IGNORE INTO line_context (group_id,message_id,sent_at,expires_at,payload)
-      SELECT ?,?, ?,expires_at,? FROM line_context WHERE group_id=? AND message_id=? AND payload IS NOT NULL AND expires_at>?`)
-      .bind(ref.groupId, botMessageId, Date.now(), JSON.stringify({ type: "inference-preview", originalId, sourceIds: [originalId] }), ref.groupId, originalId, Date.now()).run();
-  }
+  return {
+    message: { type: "text", text },
+    async stillValid() {
+      const live = policy(env, (await loadSettingsSnapshot(env)).config.lineAllowedGroupIds);
+      return !!live && live.group === ref.groupId && live.staff.has(userId)
+        && live.staff.has(original.userId!) && await valid(sourceIds);
+    },
+    onAccepted: canLink ? async botMessageId => {
+      await env.DB.prepare(`INSERT OR IGNORE INTO line_context (group_id,message_id,sent_at,expires_at,payload)
+        SELECT ?,?, ?,expires_at,? FROM line_context WHERE group_id=? AND message_id=? AND payload IS NOT NULL AND expires_at>?`)
+        .bind(ref.groupId, botMessageId, Date.now(), JSON.stringify({ type: "inference-preview", originalId, sourceIds: [originalId] }), ref.groupId, originalId, Date.now()).run();
+    } : undefined,
+  };
 }

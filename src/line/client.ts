@@ -28,8 +28,12 @@ export function validateReplyMessages(messages: LineReplyMessage[]): void {
     throw new OperationalError('line_invalid_reply_bundle', 'Invalid reply message', false);
   }
 }
+type ReplyReceipt = { requestId: string | null; readFirstSentMessageId?: () => Promise<string | undefined> };
+type ReplyReceiptOptions = { readFirstSentMessageId: boolean };
+const firstSentMessage = z.object({ sentMessages: z.array(z.object({ id: z.string().min(1) })).min(1) });
+
 export interface LineClient {
-  sendReplyMessages(replyToken: string, messages: LineReplyMessage[]): Promise<{ requestId: string | null }>;
+  sendReplyMessages(replyToken: string, messages: LineReplyMessage[], options?: ReplyReceiptOptions): Promise<ReplyReceipt>;
   pushMessage(toGroupId: string, text: string, contents?: Record<string, unknown>): Promise<void>;
   replyFlex(replyToken: string, altText: string, contents: Record<string, unknown>): Promise<void>;
   replyQuotedText(replyToken: string, text: string, quoteToken: string): Promise<void>;
@@ -69,7 +73,7 @@ export function createLineClient(config: {
     }
   }
 
-  async function sendReplyMessages(replyToken: string, messages: LineReplyMessage[]): Promise<{requestId:string|null}> {
+  async function sendReplyMessages(replyToken: string, messages: LineReplyMessage[], options?: ReplyReceiptOptions): Promise<ReplyReceipt> {
     validateReplyMessages(messages);
     if (!replyToken.trim()) throw new OperationalError('line_invalid_reply_token', 'Missing reply token', false);
     let response: Response;
@@ -77,7 +81,13 @@ export function createLineClient(config: {
       response = await config.fetch('https://api.line.me/v2/bot/message/reply', { method:'POST', headers, body:JSON.stringify({replyToken,messages}) });
     } catch (error) { throw new LineReplyError('unknown_outcome', null, 'blocked_payload', null, { cause: error }); }
     const requestId = response.headers.get('x-line-request-id');
-    if (response.ok) return {requestId};
+    if (response.ok) {
+      if (!options?.readFirstSentMessageId) return { requestId };
+      return { requestId, readFirstSentMessageId: async () => {
+        const body = await response.json().catch(() => undefined);
+        return firstSentMessage.safeParse(body).data?.sentMessages[0]?.id;
+      } };
+    }
     if (response.status >= 500) throw new LineReplyError('unknown_outcome',response.status,'blocked_payload',requestId);
     let tokenError=false;
     try { const body = await response.json() as {message?:unknown}; tokenError=typeof body.message === 'string' && /reply token/i.test(body.message); } catch { /* status still proves rejection */ }
