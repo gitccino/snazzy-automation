@@ -1,18 +1,20 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createTestEnv, testEnv } from "../helpers/env";
-import type { Env } from "../../src/env";
+import type { Env, Fetcher } from "../../src/env";
 import type { MarkerKind } from "../../src/import/marker";
 import type { SourcePhoto } from "../../src/icloud/types";
 import { createSequenceRepository } from "../../src/db/sequence-repository";
+import { serializeContext } from "../../src/db/execution-context-repository";
 import { findImportedOriginal } from "../../src/db/product-image-repository";
 import { captureOperationContext } from "../../src/settings/runtime";
 import { captureICloudImportSource } from "../../src/settings/icloud-source";
 import { handleUploadTrigger } from "../../src/routes/upload";
-import { finishManualPreparation, manualPhotos, prepareManualBatch, readManualBatch } from "../../src/import/manual-batch";
+import { finishManualPreparation, manualContext, manualPhotos, prepareManualBatch, readManualBatch } from "../../src/import/manual-batch";
 import { createAssetStore } from "../../src/import/asset-store";
 import { groupByMarkers } from "../../src/import/grouping";
 import { manualUploadApi } from "../../src/import/manual-api";
 import { runManualApply } from "../../src/import/manual-apply";
+import { reviewManualGroups } from "../../src/import/manual-review";
 import type { ImportWorkflowPayload } from "../../src/import/types";
 import type { ManualBatchView, ManualStart } from "../../src/import/manual-types";
 
@@ -106,6 +108,7 @@ function mockAirtable(loseResponses = true) {
   } = {};
   const productPatches: string[] = [];
   const codeLookups: string[] = [];
+  const lookupQueries: URL[] = [];
   const original = { id: "attExisting", filename: "existing.jpg" };
   const products = new Map<string, RecordBody>([["recProduct", {
     id: "recProduct", fields: { "Product ID": "A-7", "Brand Name": "Synthetic Brand", "Model Name": "Model 7", "Product Images": [original] },
@@ -158,9 +161,19 @@ function mockAirtable(loseResponses = true) {
       return Response.json(existing);
     }
     if (id) return (table === "tblProducts" ? hooks.productRead?.(id) : undefined) ?? Response.json(rows.get(id));
+    if (formula?.startsWith("OR(")) {
+      const codes = [...formula.matchAll(/\{Product ID\} = "(A-[1-9]\d*)"/g)].map(term => term[1]!);
+      expect(formula).toBe(`OR(${codes.map(code => `{Product ID} = "${code}"`).join(",")})`);
+      lookupQueries.push(url);
+      codeLookups.push(...codes);
+      return Response.json({ records: [...rows.values()].filter(record => codes.includes(String(record.fields["Product ID"]))) });
+    }
     expect(formula).toMatch(/^\{(?:System Group ID|Product ID)\} = "/);
     const [, field, value] = /^\{(.+)\} = "(.*)"$/.exec(formula ?? "")!;
-    if (field === "Product ID") codeLookups.push(value!);
+    if (field === "Product ID") {
+      lookupQueries.push(url);
+      codeLookups.push(value!);
+    }
     if (field === "Product ID" && codeProblem === "unavailable") return Response.json({}, { status: 503 });
     const records = [...rows.values()].filter(record => record.fields[field!] === value);
     if (field === "Product ID" && codeProblem === "ambiguous" && records[0]) records.push({ ...records[0], id: "recDuplicate" });
@@ -170,7 +183,7 @@ function mockAirtable(loseResponses = true) {
     products.set(id, { id, fields: { "Product ID": code, "Product Images": [original] } });
   }
   const names = (id: string) => (products.get(id)!.fields["Product Images"] as Attachment[]).map(item => item.filename);
-  return { mock, products, addProduct, recaptures, original, hooks, productPatches, codeLookups, names, writes: () => writes, failLookup: (problem: typeof codeProblem) => { codeProblem = problem; } };
+  return { mock, products, addProduct, recaptures, original, hooks, productPatches, codeLookups, lookupQueries, names, writes: () => writes, failLookup: (problem: typeof codeProblem) => { codeProblem = problem; } };
 }
 
 it("queues complete private previews and reserves them across pending batches and QR boundaries", async () => {
@@ -469,6 +482,303 @@ function signal() {
 }
 
 const recapture = (position: number, code: string): ManualStart => ({ position, action: "recapture", code });
+
+it("publishes ordered Review results only after all pages validate", async () => {
+  const { env, start, prepare, makePhotos, action, api, createBatch } = await fixture();
+  const batch = await start();
+  await prepare(batch, makePhotos(9));
+  await finishManualPreparation(env, batch);
+  const starts: ManualStart[] = [
+    { position: 0, action: "ignore" }, recapture(1, " a-7 "), recapture(2, "A-8"),
+    recapture(3, "A-9"), recapture(4, "A-10"), recapture(5, "A-901"),
+    recapture(6, "A-7"), recapture(7, ""), recapture(8, "bad"),
+  ];
+  await action(batch, "save", { starts });
+  const beforeOutbox = await env.DB.prepare("SELECT * FROM line_result_outbox ORDER BY result_key").all();
+  const beforeSequence = await env.DB.prepare("SELECT next_value FROM sequences WHERE name='product_id'").first("next_value");
+  let secondPageStatus = 503;
+  const cursor = "opaque/+ =かな";
+  const firstPage = [
+    catalogRow("A-901", "recWrong", "https://synthetic.airtableusercontent.com/bag"),
+    catalogRow("a-9"), catalogRow("A-8"), catalogRow("A-7", "rec7", "http://unsafe.example/bag"),
+  ];
+  const provider = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = new URL(String(input));
+    expect(init?.method ?? "GET").toBe("GET");
+    expect(url.origin + url.pathname).toBe("https://api.airtable.com/v0/appTest/tblProducts");
+    expect(url.searchParams.get("filterByFormula")).toBe('OR({Product ID} = "A-7",{Product ID} = "A-8",{Product ID} = "A-9",{Product ID} = "A-10",{Product ID} = "A-901")');
+    expect(url.searchParams.get("pageSize")).toBe("100");
+    expect(url.searchParams.has("maxRecords")).toBe(false);
+    expect(url.searchParams.getAll("fields[]")).toEqual(["Product ID", "Brand Name", "Model Name", "Product Images"]);
+    if (!url.searchParams.has("offset")) return Response.json({ records: firstPage, offset: cursor });
+    expect(url.searchParams.get("offset")).toBe(cursor);
+    return secondPageStatus === 200 ? Response.json({ records: [catalogRow("a-8")] })
+      : new Response(null, { status: secondPageStatus });
+  });
+
+  let view = await action(batch, "review");
+  expect(view.state).toBe("editing");
+  expect(view.groups?.map(group => group.error)).toEqual([
+    undefined, ...Array(6).fill("lookup_unavailable"), "code_missing", "code_invalid",
+  ]);
+  expect(view.groups?.some(group => group.match)).toBe(false);
+  expect((await api(batch, { action: "done", revision: view.revision })).status).toBe(409);
+  secondPageStatus = 200;
+  view = await action(batch, "review");
+  expect(view.state).toBe("editing");
+  expect(view.groups?.map(group => group.start)).toEqual(starts);
+  expect(view.groups?.map(group => group.count)).toEqual(Array(9).fill(1));
+  expect(view.groups?.map(group => group.error)).toEqual([
+    undefined, undefined, "code_ambiguous", "code_unknown", "code_unknown", undefined, undefined, "code_missing", "code_invalid",
+  ]);
+  expect(view.groups?.[1]?.match).toEqual({ recordId: "rec7", code: "A-7", name: "Synthetic Bag", image: null });
+  expect(view.groups?.[6]?.match).toEqual(view.groups?.[1]?.match);
+  expect(view.groups?.[5]?.match).toEqual({
+    recordId: "recWrong", code: "A-901", name: "Synthetic Bag", image: "https://synthetic.airtableusercontent.com/bag",
+  });
+  expect(JSON.parse((await readManualBatch(env.DB, batch.import_run_id))!.review_json!)).toEqual(view.groups);
+  expect((await api(batch, { action: "done", revision: view.revision })).status).toBe(409);
+  expect(provider).toHaveBeenCalledTimes(4);
+  expect(createBatch).toHaveBeenCalledTimes(1);
+  expect(await env.DB.prepare("SELECT 1 FROM product_groups WHERE import_run_id=?").bind(batch.import_run_id).first()).toBeNull();
+  expect(await env.DB.prepare("SELECT 1 FROM manual_upload_merge_locks WHERE batch_id=?").bind(batch.id).first()).toBeNull();
+  expect((await env.DB.prepare("SELECT * FROM line_result_outbox ORDER BY result_key").all()).results).toEqual(beforeOutbox.results);
+  expect(await env.DB.prepare("SELECT next_value FROM sequences WHERE name='product_id'").first("next_value")).toBe(beforeSequence);
+});
+
+function catalogRow(code: string, id = `rec${code}`, image?: string) {
+  return { id, fields: {
+    "Product ID": code, "Brand Name": "Synthetic", "Model Name": "Bag",
+    ...(image ? { "Product Images": [{ url: image }] } : {}),
+  } };
+}
+
+async function runLookup(
+  starts: ManualStart[],
+  reply: (url: URL, call: number, signal: AbortSignal) => Response | Promise<Response>,
+) {
+  const { env, start } = await fixture();
+  const batch = await start();
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], now: 0 });
+  const requests: { url: URL; time: number }[] = [];
+  const fetcher: Fetcher = async (input, init) => {
+    expect(init?.method ?? "GET").toBe("GET");
+    const url = new URL(String(input));
+    requests.push({ url, time: Date.now() });
+    return reply(url, requests.length, init!.signal!);
+  };
+  const result = reviewManualGroups(env, batch, starts, starts.length, fetcher);
+  await vi.runAllTimersAsync();
+  return { groups: await result, requests };
+}
+
+const recapturesFor = (count: number) => Array.from({ length: count }, (_, index) => recapture(index, `A-${index + 1}`));
+
+it("uses no reads without eligible groups and a singleton for repeated codes", async () => {
+  const { env, start } = await fixture();
+  const batch = await start();
+  const fetcher = vi.fn(async () => Response.json({ records: [catalogRow("A-7")], offset: "more" }));
+  const starts: ManualStart[] = [{ position: 0, action: "new" }, { position: 1, action: "ignore" }, recapture(2, " "), recapture(3, "A-0")];
+  const noReads = await reviewManualGroups(env, batch, starts, 4, fetcher);
+  expect(noReads.map(group => group.error)).toEqual(["four_photos", undefined, "code_missing", "code_invalid"]);
+  const repeated = [recapture(0, "a-7"), recapture(1, " A-7 ")];
+  const unavailable = await reviewManualGroups(env, { ...batch, recaptures_table_id: "tblProducts" }, repeated, 2, fetcher);
+  expect(unavailable.map(group => group.error)).toEqual(["recapture_unavailable", "recapture_unavailable"]);
+  expect(fetcher).not.toHaveBeenCalled();
+  const fetchSingleton = vi.fn<Fetcher>(fetcher);
+  const groups = await reviewManualGroups(env, batch, repeated, 2, fetchSingleton);
+  expect(groups.map(group => group.error)).toEqual(["code_ambiguous", "code_ambiguous"]);
+  expect(fetchSingleton).toHaveBeenCalledTimes(1);
+  const url = new URL(String(fetchSingleton.mock.calls[0]![0]));
+  expect(url.searchParams.get("filterByFormula")).toBe('{Product ID} = "A-7"');
+  expect(url.searchParams.get("maxRecords")).toBe("2");
+  expect(url.searchParams.has("pageSize")).toBe(false);
+});
+
+it("paces chunks and pages and retains completed results when rate limited", async () => {
+  const { groups, requests } = await runLookup(recapturesFor(42), (_url, call) => {
+    if (call === 1) return Response.json({ records: [catalogRow("A-1")], offset: "second" });
+    if (call === 2) return Response.json({ records: [] });
+    return new Response(null, { status: 429, headers: { "Retry-After": "30" } });
+  });
+  expect(requests.map(request => request.time)).toEqual([0, 250, 500]);
+  expect(requests[1]!.url.searchParams.get("offset")).toBe("second");
+  const formulas = requests.map(request => request.url.searchParams.get("filterByFormula"));
+  expect(formulas[1]).toBe(formulas[0]);
+  expect(formulas[0]?.match(/Product ID/g)).toHaveLength(20);
+  expect(formulas[2]).toContain('{Product ID} = "A-21"');
+  expect(groups[0]?.match?.code).toBe("A-1");
+  expect(groups.slice(1, 20).every(group => group.error === "code_unknown")).toBe(true);
+  expect(groups.slice(20).every(group => group.error === "lookup_unavailable" && !group.match)).toBe(true);
+});
+
+it.each([
+  ["malformed row", 2, () => ({ records: [catalogRow("A-1"), { id: "invalid", fields: {} }] })],
+  ["unassignable row", 2, () => ({ records: [catalogRow("A-900")] })],
+  ["conflicting record IDs", 2, () => ({ records: [catalogRow("A-2", "recA-1")] })],
+  ["mapping offset beyond the hard URL limit", 1, () => ({ records: [catalogRow("A-1")], offset: "界".repeat(1700) })],
+  ["empty cursor", 2, () => ({ records: [], offset: "" })],
+  ["cursor cycle", 2, () => ({ records: [], offset: "cursor1" })],
+  ["page exhaustion", 4, (call: number) => ({ records: [], offset: `cursor${call}` })],
+] as const)("discards incomplete matches after %s and continues independent chunks", async (_label, pages, secondPage) => {
+  const { groups, requests } = await runLookup(recapturesFor(21), (url, call) => {
+    if (url.searchParams.has("maxRecords")) return Response.json({ records: [catalogRow("A-21")] });
+    if (call === 1 && pages !== 1) return Response.json({ records: [catalogRow("A-1")], offset: "cursor1" });
+    return Response.json(secondPage(call));
+  });
+  expect(requests).toHaveLength(pages + 1);
+  expect(groups.slice(0, 20).every(group => group.error === "lookup_unavailable" && !group.match)).toBe(true);
+  expect(groups[20]?.match?.code).toBe("A-21");
+});
+
+it("times out a page, discards its partial results, and continues independent lookups", async () => {
+  vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new DOMException("Timed out", "TimeoutError")), ms);
+    return controller.signal;
+  });
+  const { groups, requests } = await runLookup(recapturesFor(21), (url, call, abort) => {
+    if (call === 1) return Response.json({ records: [catalogRow("A-1")], offset: "next" });
+    if (url.searchParams.has("offset")) {
+      return new Promise((_, reject) => abort.addEventListener("abort", () => reject(abort.reason), { once: true }));
+    }
+    return Response.json({ records: [catalogRow("A-21")] });
+  });
+  expect(requests.map(request => request.time)).toEqual([0, 250, 5250]);
+  expect(groups.slice(0, 20).every(group => group.error === "lookup_unavailable" && !group.match)).toBe(true);
+  expect(groups[20]?.match?.code).toBe("A-21");
+});
+
+it("stops after the request budget even when independent chunks remain", async () => {
+  const { groups, requests } = await runLookup(recapturesFor(161), (_url, call) => Response.json({
+    records: [], ...(call % 4 === 0 ? {} : { offset: `cursor${call}` }),
+  }));
+  expect(requests).toHaveLength(32);
+  expect(groups.slice(0, 160).every(group => group.error === "code_unknown")).toBe(true);
+  expect(groups[160]?.error).toBe("lookup_unavailable");
+});
+
+it("splits long mapped formulas before sending GETs with 64-character codes", async () => {
+  const { env, start } = await fixture();
+  const batch = await start();
+  const context = manualContext(batch);
+  const map = {
+    "Product ID": "ร".repeat(200), "Brand Name": "ช".repeat(200),
+    "Model Name": "น".repeat(200), "Product Images": "ภ".repeat(200),
+  };
+  batch.settings_context_json = serializeContext({
+    ...context, settings: { ...context.settings, config: { ...context.settings.config, airtableProductFieldMap: map } },
+  });
+  const codes = Array.from({ length: 5 }, (_, index) => `A-${String(index + 1).repeat(62)}`);
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], now: 0 });
+  const fetcher = vi.fn<Fetcher>(async input => {
+    const url = new URL(String(input));
+    const requested = codes.filter(code => url.searchParams.get("filterByFormula")?.includes(`"${code}"`));
+    return Response.json({ records: requested.map(code => ({
+      id: `rec${code}`, fields: { [map["Product ID"]]: code, [map["Brand Name"]]: "Thai catalog" },
+    })) });
+  });
+  const result = reviewManualGroups(env, batch, codes.map((code, index) => recapture(index, code)), codes.length, fetcher);
+  await vi.runAllTimersAsync();
+  expect((await result).map(group => group.match?.name)).toEqual(Array(5).fill("Thai catalog"));
+  const urls = fetcher.mock.calls.map(([input]) => new URL(String(input)));
+  expect(urls).toHaveLength(2);
+  expect(urls.flatMap(url => [...url.searchParams.get("filterByFormula")!.matchAll(/"(A-\d+)"/g)].map(term => term[1]))).toEqual(codes);
+  for (const url of urls) {
+    expect(url.href.length).toBeLessThanOrEqual(14_000);
+    expect(url.searchParams.get("filterByFormula")).toContain(`{${map["Product ID"]}}`);
+    expect(url.searchParams.getAll("fields[]")).toEqual(Object.values(map));
+  }
+});
+
+it("discards a blocked Review when Save advances the revision and recovers a lost Review response", async () => {
+  const { start, prepare, makePhotos, env, action, api } = await fixture();
+  const batch = await start();
+  await prepare(batch, makePhotos(2));
+  await finishManualPreparation(env, batch);
+  const saved = await action(batch, "save", { starts: [recapture(0, "A-7"), recapture(1, "A-8")] });
+  const started = signal();
+  const released = signal();
+  const provider = vi.spyOn(globalThis, "fetch").mockImplementationOnce(async () => {
+    started.resolve();
+    await released.wait;
+    return Response.json({ records: [catalogRow("A-7"), catalogRow("A-8")] });
+  }).mockResolvedValueOnce(Response.json({ records: [catalogRow("A-9")] }));
+  const review = api(batch, { action: "review", revision: saved.revision });
+  await started.wait;
+  const changed = { action: "save", revision: saved.revision, starts: [recapture(0, "A-9")] };
+  try {
+    const status = (await Promise.all([api(batch, changed), api(batch, changed)])).map(response => response.status).sort();
+    expect(status).toEqual([200, 409]);
+  } finally {
+    released.resolve();
+  }
+  expect(await (await review).json()).toEqual({ error: "batch_changed" });
+  const edited = await (await api(batch)).json<ManualBatchView>();
+  expect(edited).toMatchObject({ revision: saved.revision + 1, starts: changed.starts, groups: null });
+  await api(batch, { action: "review", revision: edited.revision });
+  const loaded = await (await api(batch)).json<ManualBatchView>();
+  expect(loaded).toMatchObject({
+    state: "reviewed", revision: edited.revision + 1, groups: [{ match: { code: "A-9" } }],
+  });
+  expect((await api(batch, { action: "review", revision: edited.revision })).status).toBe(409);
+  expect(provider).toHaveBeenCalledTimes(2);
+});
+
+it.each(["record ID", "code", "name"] as const)("blocks a changed %s at preflight and before a repeated recapture", async change => {
+  const { env, reviewed, makePhotos, api, action } = await fixture();
+  const provider = mockAirtable(false);
+  provider.addProduct("recOther", "A-8");
+  const batch = await reviewed(makePhotos(3), [recapture(0, "A-7"), recapture(1, "A-8"), recapture(2, "A-7")]);
+  const original = provider.products.get("recProduct")!;
+  const beforeSequence = await env.DB.prepare("SELECT next_value FROM sequences WHERE name='product_id'").first("next_value");
+  const alter = () => {
+    if (change === "record ID") {
+      provider.products.delete(original.id);
+      provider.products.set("recReplacement", { ...original, id: "recReplacement" });
+    } else {
+      const fields = change === "code" ? { "Product ID": "A-99" } : { "Brand Name": "Changed" };
+      provider.products.set(original.id, { ...original, fields: { ...original.fields, ...fields } });
+    }
+  };
+  const restore = () => {
+    provider.products.delete("recReplacement");
+    provider.products.set(original.id, original);
+  };
+  await action(batch, "done");
+  alter();
+  await runManualApply(env, batch.import_run_id, 1, step);
+  expect(provider.writes()).toBe(0);
+  expect(await (await api(batch)).json()).toMatchObject({ state: "editing", error: "review_targets_changed" });
+
+  restore();
+  await action(batch, "review");
+  await action(batch, "done");
+  provider.lookupQueries.length = 0;
+  const alteredBeforeLast = {
+    async do<T>(name: string, callback: () => Promise<T>) {
+      if (name === "apply-group-2") alter();
+      return callback();
+    },
+  };
+  await expect(runManualApply(env, batch.import_run_id, 2, alteredBeforeLast)).rejects.toThrow("manual_target_changed");
+  expect(provider.productPatches).toEqual(["recProduct", "recOther"]);
+  expect(provider.recaptures.size).toBe(2);
+  expect(provider.lookupQueries.map(url => url.searchParams.get("maxRecords"))).toEqual([null, "2", "2", "2"]);
+  const frozen = await (await api(batch)).json<ManualBatchView>();
+  expect(frozen.state).toBe("retry");
+  expect(frozen.groups?.[2]?.match?.recordId).toBe(original.id);
+
+  restore();
+  const attachments = original.fields["Product Images"] as Attachment[];
+  attachments[0]!.url = "https://synthetic.airtableusercontent.com/rotated";
+  await action(batch, "done");
+  await runManualApply(env, batch.import_run_id, 3, step);
+  expect(await (await api(batch)).json()).toMatchObject({ state: "done" });
+  expect(provider.productPatches).toEqual(["recProduct", "recOther", "recProduct"]);
+  expect(provider.recaptures.size).toBe(3);
+  expect(await env.DB.prepare("SELECT next_value FROM sequences WHERE name='product_id'").first("next_value")).toBe(beforeSequence);
+}, 10000);
 
 it("finishes opposite-order batches and a repeated target after releasing each completed lock", async () => {
   const { env, reviewed, makePhotos, action, api } = await fixture();
