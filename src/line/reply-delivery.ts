@@ -131,10 +131,12 @@ export async function deliverEventReply(input: {
   const prepare=(sequence:number|null)=>deps.repo.prepareDispatch({
     ...input, candidateSequence:sequence, messages:durableMessages,
   });
-  let prepared=await prepare(candidate?.sequence??null);
+  let queuedSequence = candidate?.sequence ?? null;
+  let prepared=await prepare(queuedSequence);
   if(prepared==='head_changed') {
     if(!normal.length && !privateReply)return 'ignored';
-    durableMessages=normal; prepared=await prepare(null);
+    queuedSequence = null;
+    durableMessages=normal; prepared=await prepare(queuedSequence);
   }
   if(prepared!=='prepared')return 'duplicate';
   if (privateReply && !await privateReply.stillValid().catch(() => false)) privateReply = undefined;
@@ -151,7 +153,9 @@ export async function deliverEventReply(input: {
   }
   catch(error) {
     if(error instanceof LineReplyError && error.classification==='definite_rejection') {
-      await retryReplyPersistence(()=>deps.repo.reject(input.eventId,error.disposition,{status:error.status,requestId:error.requestId}));return 'rejected';
+      const disposition = privateReply && queuedSequence !== null && error.status === 400 && error.rejectedFirstMessageOnly
+        ? 'retry_on_new_event' : error.disposition;
+      await retryReplyPersistence(()=>deps.repo.reject(input.eventId,disposition,{status:error.status,requestId:error.requestId}));return 'rejected';
     }
     await retryReplyPersistence(()=>deps.repo.markUncertain(input.eventId,error instanceof LineReplyError?{status:error.status,requestId:error.requestId}:undefined));return 'uncertain';
   }

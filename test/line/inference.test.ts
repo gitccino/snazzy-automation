@@ -95,7 +95,11 @@ function setup(overrides: Partial<Env> = {}, imageBodies: Record<string, Uint8Ar
 afterEach(async () => {
   vi.unstubAllGlobals();
   const { DB, LINE_CONTEXT_BUCKET } = testEnv();
-  await DB.prepare("DELETE FROM line_context").run();
+  await DB.batch([
+    DB.prepare("DELETE FROM line_context"),
+    DB.prepare("DELETE FROM line_reply_dispatches"),
+    DB.prepare("DELETE FROM line_result_outbox"),
+  ]);
   const { objects } = await LINE_CONTEXT_BUCKET.list();
   if (objects.length) await LINE_CONTEXT_BUCKET.delete(objects.map(object => object.key));
 });
@@ -389,6 +393,84 @@ it("retains a rejected queued result for the next ordinary message without repla
   expect(h.replies).toHaveLength(2);
   expect(h.replies[1]).toEqual({ replyToken: "reply-new-token", messages });
   expect(await queue.head(group)).toBeNull();
+});
+
+const privateProviderDetail = "synthetic private provider detail";
+const indexedReplyError = (...properties: (string | undefined)[]) => ({
+  message: `The request body has ${properties.length} error(s)`,
+  details: properties.map(property => ({ property, message: privateProviderDetail })),
+});
+
+it.each([
+  { name: "opaque-400", status: 400, body: { message: "Invalid messages" }, state: "blocked" },
+  { name: "opaque-token-reference", status: 400, body: { message: "Invalid messages for reply token" }, state: "blocked" },
+  { name: "unsupported-error-summary", status: 400, body: { ...indexedReplyError("messages[0].text"), message: "Invalid messages" }, state: "blocked" },
+  { name: "preview-only-400", status: 400, body: indexedReplyError("messages[0].text"), state: "pending" },
+  { name: "mixed-indexes", status: 400, body: indexedReplyError("messages[0].text", "messages[1].text"), state: "blocked" },
+  { name: "unindexed-detail", status: 400, body: indexedReplyError("messages[0].text", undefined), state: "blocked" },
+  { name: "ambiguous-path", status: 400, body: indexedReplyError("messages[0].text, messages[1].text"), state: "blocked" },
+  { name: "incomplete-details", status: 400, body: { ...indexedReplyError("messages[0].text"), message: "The request body has 2 error(s)" }, state: "blocked" },
+  { name: "uncertain-500", status: 500, body: indexedReplyError("messages[0].text"), state: "uncertain" },
+])("keeps queue delivery safe for $name", async ({ name, status, body, state }) => {
+  const h = setup();
+  const queue = createLineReplyRepository(h.env.DB, { now: () => new Date() });
+  const messages = Array.from({ length: state === "pending" ? 4 : 1 }, (_, index) => ({ type: "text" as const, text: `Synthetic queued result ${index}` }));
+  await queue.enqueueResult({ resultKey: name, groupId: group, result: {
+    schemaVersion: 1, kind: "import", runId: name, generation: 1, notificationCycle: 1, outcome: "success", messages,
+  } });
+  h.lineReply.mockReturnValueOnce(Response.json(body, { status, headers: { "x-line-request-id": "synthetic-rejection" } }));
+  const first = lineEvent(name, tag("A1234 ขายแล้ว 15900"));
+  await h.replay(first);
+  expect(h.replies).toEqual([{
+    replyToken: `reply-${name}`,
+    messages: [{ type: "text", text: expect.stringContaining(noRecording) }, ...messages],
+  }]);
+  expect((await queue.head(group))?.state).toBe(state);
+  const dispatch = await h.env.DB.prepare("SELECT * FROM line_reply_dispatches WHERE event_id=?").bind(`evt-${name}`).first();
+  expect(dispatch).toMatchObject({
+    phase: state === "uncertain" ? "uncertain" : "rejected",
+    disposition: state === "uncertain" ? null : state === "pending" ? "retry_on_new_event" : "blocked_payload",
+    messages_json: JSON.stringify(messages), http_status: status, request_id: "synthetic-rejection",
+    rejection_proven: state === "uncertain" ? 0 : 1,
+  });
+  for (const artifact of [dispatch, h.stepResults]) {
+    expect(JSON.stringify(artifact)).not.toContain(privateProviderDetail);
+    expect(JSON.stringify(artifact)).not.toContain(noRecording);
+  }
+  const next = lineEvent(`${name}-new-token`, text("ข้อความทั่วไป"));
+  await h.replay(first, next, next);
+  expect(h.anthropic).toHaveBeenCalledOnce();
+  if (state === "pending") {
+    expect(h.replies).toHaveLength(2);
+    expect(h.replies[1]).toEqual({ replyToken: `reply-${name}-new-token`, messages });
+    expect(await queue.head(group)).toBeNull();
+  } else {
+    expect(h.replies).toHaveLength(1);
+    expect((await queue.head(group))?.state).toBe(state);
+  }
+});
+
+it("leaves a full queue bundle intact and keeps its indexed rejection blocked without a bundled preview", async () => {
+  const h = setup();
+  const queue = createLineReplyRepository(h.env.DB, { now: () => new Date() });
+  const messages = Array.from({ length: 5 }, (_, index) => ({ type: "text" as const, text: `Full bundle message ${index}` }));
+  await queue.enqueueResult({ resultKey: "full-bundle", groupId: group, result: {
+    schemaVersion: 1, kind: "import", runId: "full-bundle", generation: 1, notificationCycle: 1, outcome: "success", messages,
+  } });
+  h.lineReply.mockImplementationOnce(() => Response.json(indexedReplyError("messages[0].text"), { status: 400 }));
+  await h.replay(lineEvent("full-bundle-preview", tag("A1234 ขายแล้ว 15900")));
+  expect(h.replies[0]?.messages).toEqual([{ type: "text", text: expect.stringContaining(noRecording) }]);
+  expect((await queue.head(group))?.state).toBe("pending");
+  expect(await h.env.DB.prepare("SELECT disposition, messages_json, candidate_sequence FROM line_reply_dispatches WHERE event_id='evt-full-bundle-preview'").first())
+    .toEqual({ disposition: "blocked_payload", messages_json: "[]", candidate_sequence: null });
+
+  h.lineReply.mockImplementationOnce(() => Response.json(indexedReplyError("messages[0].text"), { status: 400 }));
+  await h.replay(lineEvent("full-bundle-attempt", text("ข้อความทั่วไป")));
+  expect(h.replies[1]).toEqual({ replyToken: "reply-full-bundle-attempt", messages });
+  expect((await queue.head(group))?.state).toBe("blocked");
+  await h.replay(lineEvent("full-bundle-followup", text("ข้อความทั่วไป")));
+  expect(h.replies).toHaveLength(2);
+  expect(h.anthropic).toHaveBeenCalledOnce();
 });
 
 it("holds the queued result if the group is removed during inference", async () => {
