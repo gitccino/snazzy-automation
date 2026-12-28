@@ -21,7 +21,19 @@ const trigger = z.object({
   message: z.object({ id: z.string().min(1), type: z.literal("text"), text: z.string(), quotedMessageId: z.string().min(1).optional(), mention: z.object({ mentionees: z.array(z.unknown()) }).optional() }),
 });
 const previewLink = z.strictObject({ type: z.literal("inference-preview"), originalId: z.string().min(1), sourceIds: z.array(z.string().min(1)).min(1).max(32) });
-const providerResponse = z.object({ stop_reason: z.literal("end_turn"), content: z.tuple([z.object({ type: z.literal("text"), text: z.string().max(16_384) })]) });
+const textBlock = z.object({ type: z.literal("text"), text: z.string().max(16_384) });
+const thinkingBlock = z.object({ type: z.enum(["thinking", "redacted_thinking"]) });
+const providerResponse = z.object({
+  stop_reason: z.literal("end_turn"),
+  content: z.array(z.union([textBlock, thinkingBlock])).min(1).max(8),
+}).transform((data, ctx) => {
+  const texts = data.content.filter((block): block is z.infer<typeof textBlock> => block.type === "text");
+  if (texts.length !== 1) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "expected_single_text_block" });
+    return z.NEVER;
+  }
+  return texts[0]!.text;
+});
 type Reference = { groupId: string; messageId: string; timestamp: number };
 
 function policy(env: Env, allowed: readonly string[]) {
@@ -93,17 +105,35 @@ async function ask(env: Env, content: unknown[], timestamp: number) {
   const response = await fetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
     headers: { "x-api-key": env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" },
-    body: JSON.stringify({ model, max_tokens: 1800, system: `${prompt}\nBangkok date: ${bangkokDay(timestamp)}.`, messages: [{ role: "user", content }] }),
+    body: JSON.stringify({ model, max_tokens: 4096, system: `${prompt}\nBangkok date: ${bangkokDay(timestamp)}.`, messages: [{ role: "user", content }] }),
     redirect: "manual",
     signal: AbortSignal.timeout(15_000),
   });
   if (!response.ok) {
+    console.error("line_inference_provider_status", { status: response.status, requestId: response.headers.get("request-id") });
     await response.body?.cancel();
     throw new Error("inference_provider_status");
   }
-  const text = providerResponse.parse(await response.json()).content[0].text.trim();
-  const fenced = /^```json\r?\n([\s\S]*?)\r?\n```$/.exec(text);
-  return JSON.parse(fenced?.[1] ?? text) as unknown;
+  const raw = await response.json() as unknown;
+  const parsed = providerResponse.safeParse(raw);
+  if (!parsed.success) {
+    const obj = typeof raw === "object" && raw !== null ? raw as { stop_reason?: unknown; content?: unknown } : null;
+    console.error("line_inference_response_invalid", {
+      stopReason: typeof obj?.stop_reason === "string" ? obj.stop_reason : null,
+      blockTypes: Array.isArray(obj?.content)
+        ? obj.content.map(block => (typeof block === "object" && block !== null && "type" in block && typeof block.type === "string" ? block.type : "unknown"))
+        : null,
+    });
+    throw new Error("inference_response_invalid");
+  }
+  const text = parsed.data.trim();
+  const fenced = /^```(?:json)?\r?\n([\s\S]*?)\r?\n```$/.exec(text);
+  try {
+    return JSON.parse(fenced?.[1] ?? text) as unknown;
+  } catch {
+    console.error("line_inference_json_invalid", { length: text.length, fenced: !!fenced });
+    throw new Error("inference_json_invalid");
+  }
 }
 
 function stripMentions(message: RetainedLineMessage) {
@@ -208,13 +238,23 @@ export async function prepareLineInference(env: Env, ref: Reference): Promise<Pr
       } else {
         const preview = validateInference(value, sources, ref.timestamp, primary ?? null);
         if (preview.text !== inferenceUnavailable) text = preview.text;
+        else {
+          const obj = typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null;
+          console.warn("line_inference_envelope_invalid", {
+            isObject: !!obj,
+            hasActions: Array.isArray(obj?.actions),
+            hasQuestion: obj ? "question" in obj : false,
+          });
+        }
         const sales = preview.actions.filter(action => action.intent === "soldout");
         canLink = !!saleProduct && sales.length === 1
           && sales[0]?.inputs.productId === saleProduct && !sales[0].missing.length;
       }
     }
-  } catch {
+  } catch (error) {
     // The Worker fallback is safe to show only while its source remains available.
+    const logged = error instanceof Error && ["inference_provider_status", "inference_response_invalid", "inference_json_invalid", "inference_context_changed"].includes(error.message);
+    if (!logged) console.error("line_inference_failed", { reason: error instanceof Error ? error.name : "unknown" });
   }
   if (!await valid(sourceIds)) {
     if (!await valid([current.id])) return;

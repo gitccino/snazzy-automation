@@ -260,6 +260,26 @@ it.each([
   if (!accepted) expect(h.replies[0]?.messages[0]?.text).not.toContain("฿15,900");
 });
 
+it.each([
+  { name: "thinking + text", blocks: (json: string) => [{ type: "thinking", thinking: "reasoning", signature: "sig" }, { type: "text", text: json }], accepted: true },
+  { name: "redacted_thinking + text", blocks: (json: string) => [{ type: "redacted_thinking", data: "opaque" }, { type: "text", text: json }], accepted: true },
+  { name: "plain fence + thinking", blocks: (json: string) => [{ type: "thinking", thinking: "reasoning" }, { type: "text", text: "```\n" + json + "\n```" }], accepted: true },
+  { name: "thinking only", blocks: () => [{ type: "thinking", thinking: "reasoning" }], accepted: false },
+  { name: "two text blocks", blocks: (json: string) => [{ type: "text", text: json }, { type: "text", text: json }], accepted: false },
+  { name: "tool_use + text", blocks: (json: string) => [{ type: "tool_use", id: "t1", name: "x", input: {} }, { type: "text", text: json }], accepted: false },
+])("handles Claude Haiku 5.5 content blocks for $name", async ({ name, blocks, accepted }) => {
+  const h = setup();
+  h.anthropic.mockImplementationOnce(body => Response.json({
+    stop_reason: "end_turn",
+    content: blocks(JSON.stringify({ actions: [sale(modelContext(body), 15900)], question: null })),
+  }));
+  await h.replay(lineEvent("blocks-" + name, tag("A1234 ขายแล้ว 15900")));
+  expect(h.anthropic).toHaveBeenCalledOnce();
+  expect(h.replies[0]?.messages[0]?.text).toContain(noRecording);
+  expect(h.replies[0]?.messages[0]?.text).toContain(accepted ? "/soldout · A-1234 · ฿15,900" : "ตอนนี้อ่านคำขอไม่ได้ค่ะ");
+  if (!accepted) expect(h.replies[0]?.messages[0]?.text).not.toContain("฿15,900");
+});
+
 it("fails safely on provider error and never retries or routes elsewhere", async () => {
   const h = setup();
   h.anthropic.mockResolvedValueOnce(new Response("private provider error", { status: 503 }));
