@@ -121,7 +121,7 @@ function buildRequestParams(model: string, products: CaptionRequestProduct[]) {
     max_tokens: 16_000,
     thinking: { type: "adaptive" as const },
     tools: [CAPTIONS_TOOL_SCHEMA],
-    tool_choice: { type: "tool" as const, name: "submit_captions" },
+    tool_choice: { type: "auto" as const },
     messages: [{ role: "user" as const, content: buildPrompt(products) }],
   };
 }

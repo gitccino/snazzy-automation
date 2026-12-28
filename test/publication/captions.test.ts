@@ -245,7 +245,7 @@ describe("requestCaptionBatch", () => {
       expect.objectContaining({
         model: "claude-opus-5",
         thinking: { type: "adaptive" },
-        tool_choice: { type: "tool", name: "submit_captions" },
+        tool_choice: { type: "auto" },
       }),
     );
     const request = create.mock.calls[0]![0];

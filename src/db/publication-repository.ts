@@ -557,6 +557,23 @@ export async function advanceUnconfirmedPublicationRestart(db:D1Database,clock:C
   return current?.generation===generation && current.notificationCycle===notificationCycle ? 'not_needed':'contended';
 }
 
+// Claim failure atomically against Google write admission. Legacy attempts
+// without positive evidence must still discover potentially orphaned copies.
+export async function failBeforeGoogleWrite(
+  db: D1Database, clock: Clock, runId: string, generation: number,
+  owner: { workflowId: string; notificationCycle: number },
+): Promise<boolean> {
+  const result = await db.prepare(`UPDATE publication_jobs SET state='failed', updated_at=?
+    WHERE publication_run_id=? AND generation=? AND notification_cycle=? AND correlation_id=?
+      AND state='generating' AND temp_doc_id IS NULL AND finalization_json IS NULL
+      AND EXISTS (SELECT 1 FROM publication_google_write_evidence e
+        WHERE e.publication_run_id=publication_jobs.publication_run_id
+          AND e.generation=publication_jobs.generation AND e.notification_cycle=publication_jobs.notification_cycle
+          AND e.protocol_version=1 AND e.state='tracking')`)
+    .bind(clock.now().toISOString(), runId, generation, owner.notificationCycle, owner.workflowId).run();
+  return result.meta.changes === 1;
+}
+
 export async function admitPublicationGoogleCopy(db: D1Database, runId: string, generation: number, notificationCycle: number, workflowId: string): Promise<boolean> {
   const owner = await db.prepare(`UPDATE publication_jobs SET updated_at=updated_at
     WHERE publication_run_id=? AND generation=? AND notification_cycle=? AND correlation_id=? AND state NOT IN ('succeeded','failed','validation_failed')`).bind(runId, generation, notificationCycle, workflowId).run();
