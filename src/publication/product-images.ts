@@ -86,6 +86,22 @@ export async function reconcileProductImageIntent(deps: ImagePreparationDeps, ow
   return "conflicted";
 }
 
+// Airtable accepts the PATCH before it has fetched every signed preview.
+// Poll only the read side, even when workflow retries are disabled.
+async function waitForPreviews(deps: ImagePreparationDeps, owner: ImageOwner, afterPatch = false) {
+  for (const delay of [0, 1000, 2000, 4000, 8000, 15000, 30000]) {
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    try {
+      const result = await reconcileProductImageIntent(deps, owner);
+      if (result === "ready" || result === "conflicted") return result;
+      if (result === "original" && !afterPatch) return result;
+    } catch (cause) {
+      if (!(cause instanceof OperationalError && cause.code === "product_image_ingestion_pending")) throw cause;
+    }
+  }
+  throw error("product_image_ingestion_pending", true);
+}
+
 export async function beginProductImagePreparation(deps: ImagePreparationDeps, workflowId: string, product: RawPublicationProduct): Promise<ImagePreparationContext> {
   const images = await currentAttachments(deps, product.airtableRecordId);
   const wanted = snapshot(product.attachments);
@@ -109,9 +125,8 @@ export async function beginProductImagePreparation(deps: ImagePreparationDeps, w
       const resumed = await resumeImagePreparation(deps.db, deps.clock, workflowId, observed);
       if (!resumed) throw error("product_image_owner_changed", true);
       if (observed.intent) {
-        const outcome = await reconcileProductImageIntent(deps, resumed);
+        const outcome = await waitForPreviews(deps, resumed);
         if (outcome === "original") return { owner: resumed, product };
-        if (outcome === "pending") throw error("product_image_ingestion_pending", true);
         if (outcome === "conflicted") {
           for (const image of images) {
             if (!await findOriginalImage(deps.db, product.airtableRecordId, image.id) && observed.intent.some(item => item.kind === "preview" && item.filename === image.filename)) {
@@ -224,9 +239,8 @@ export async function replaceProductImagePreviews(deps: ImagePreparationDeps, co
     await persistImageIntent(deps.db, deps.clock, owner, intent);
     operation = (await readImagePreparation(deps.db, owner.recordId))!;
   }
-  const outcome = await reconcileProductImageIntent(deps, owner);
+  const outcome = await waitForPreviews(deps, owner);
   if (outcome === "ready") return preparedProduct(deps, product);
-  if (outcome === "pending") throw error("product_image_ingestion_pending", true);
   if (outcome === "conflicted") throw error("product_image_source_changed");
   const patches = await Promise.all(operation.intent!.map(async item => item.kind === "retain" ? { id: item.attachmentId } : {
     url: await deps.assets.signUrl(item.r2Key, 900, AIRTABLE_PREVIEW_VARIANT), filename: item.filename,
@@ -235,9 +249,8 @@ export async function replaceProductImagePreviews(deps: ImagePreparationDeps, co
   if (!sameSnapshot(snapshot(await currentAttachments(deps, owner.recordId)), operation.snapshot)) throw error("product_image_source_changed");
   await assertImageOwner(deps.db, owner);
   await replaceProductImages(deps.fetcher, deps.config, deps.airtableToken, owner.recordId, patches);
-  const applied = await reconcileProductImageIntent(deps, owner);
+  const applied = await waitForPreviews(deps, owner, true);
   if (applied === "conflicted") throw error("product_image_source_changed");
-  if (applied !== "ready") throw error("product_image_ingestion_pending", true);
   return preparedProduct(deps, product);
 }
 
