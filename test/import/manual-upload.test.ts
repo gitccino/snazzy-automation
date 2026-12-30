@@ -7,6 +7,8 @@ import type { Env, Fetcher } from "../../src/env";
 import type { MarkerKind } from "../../src/import/marker";
 import type { SourcePhoto } from "../../src/icloud/types";
 import { createSequenceRepository } from "../../src/db/sequence-repository";
+import { createImportRepository } from "../../src/db/import-repository";
+import { sequentialIdGenerator } from "../helpers/fakes";
 import { serializeContext } from "../../src/db/execution-context-repository";
 import { findImportedOriginal } from "../../src/db/product-image-repository";
 import { captureOperationContext } from "../../src/settings/runtime";
@@ -14,7 +16,7 @@ import { captureICloudImportSource } from "../../src/settings/icloud-source";
 import { handleUploadTrigger } from "../../src/routes/upload";
 import { finishManualPreparation, manualContext, manualPhotos, manualPreviewKey, prepareManualBatch, readManualBatch } from "../../src/import/manual-batch";
 import { createAssetStore } from "../../src/import/asset-store";
-import { groupByMarkers } from "../../src/import/grouping";
+import { computeGroupHash, groupByMarkers } from "../../src/import/grouping";
 import { manualUploadApi } from "../../src/import/manual-api";
 import { runManualApply } from "../../src/import/manual-apply";
 import { reviewManualGroups } from "../../src/import/manual-review";
@@ -292,7 +294,19 @@ it.each([
     expect(await (await env.IMAGES_BUCKET.get(row.original_key!))?.text()).toBe(original(row.ordinal));
     expect(await (await env.IMAGES_BUCKET.get(manualPreviewKey(batch.id, row.ordinal)))?.text()).toBe(preview(row.ordinal));
   }
-  expect(await outbox()).toMatchObject([{ outcome: "success", messages: [{ text: expect.stringContaining(`(${count} รูป)`) }] }]);
+  expect(await outbox()).toMatchObject([{ outcome: "success", messages: [{
+    type: "flex", altText: `รูปพร้อมจัดกลุ่มแล้ว (${count} รูป)`,
+    contents: { type: "bubble", body: { contents: [
+      { contents: [
+        { type: "image", url: "https://example.workers.dev/line/icons/cloud-upload-v1.png" },
+        { contents: [{ text: "รูปพร้อมจัดกลุ่มแล้ว" }, { text: `ทั้งหมด ${count} รูป` }] },
+      ] },
+      {
+        action: { type: "uri", label: "เริ่มจัดกลุ่ม", uri: `${origin}/upload/${batch.id}?openExternalBrowser=1` },
+        contents: [{ text: "เริ่มจัดกลุ่ม" }],
+      },
+    ] } },
+  }] }]);
   expect(await env.DB.prepare("SELECT 1 FROM product_groups WHERE import_run_id=?").bind(batch.import_run_id).first()).toBeNull();
   expect(fetcher.mock.calls.every(([url]) => new URL(String(url)).hostname.endsWith("icloud.com") ||
     new URL(String(url)).hostname.endsWith("icloud-content.com"))).toBe(true);
@@ -334,7 +348,7 @@ it.each([
   expect(rows.every(row => row.original_key)).toBe(true);
   expect(writes.size).toBe(264);
   expect([...writes.values()].every(count => count === 1)).toBe(true);
-  expect(await outbox()).toMatchObject([{ outcome: "success", messages: [{ text: expect.stringContaining("(132 รูป)") }] }]);
+  expect(await outbox()).toMatchObject([{ outcome: "success", messages: [{ type: "flex", altText: "รูปพร้อมจัดกลุ่มแล้ว (132 รูป)" }] }]);
   expect(await env.DB.prepare("SELECT 1 FROM product_groups WHERE import_run_id=?").bind(batch.import_run_id).first()).toBeNull();
   expect(fetcher.mock.calls.some(([url]) => new URL(String(url)).hostname === "api.airtable.com")).toBe(false);
 });
@@ -586,6 +600,79 @@ it("reviews the match, rejects changes, and retries lost provider responses with
   expect((await api()).status).toBe(410);
 }, 20000);
 
+async function withFailedQrGroups() {
+  const setup = await fixture();
+  const { env, source: { sourceAlbumId }, makePhotos } = setup;
+  const photos = makePhotos(38 + 132);
+  const repo = createImportRepository(env.DB, sequentialIdGenerator("qr"), clock);
+  const run = { id: crypto.randomUUID(), sourceAlbumId };
+  await repo.createImportRun({ ...run, trigger: "line" });
+  const groups = [[0, 4], [0, 4, 6], [8, 9, 10, 11, 12, 15], [16, 17]];
+  for (const { applePhotoId, position } of photos.slice(0, 38)) {
+    const isMarker = groups.some(group => group[0] === position);
+    await repo.recordPhotoAsset({
+      id: crypto.randomUUID(), importRunId: run.id, sourceAlbumId, applePhotoId, position,
+      isMarker, markerKind: isMarker ? "product_start" : "none", contentHash: applePhotoId, r2Key: applePhotoId,
+    });
+  }
+  for (const [ordinal, positions] of groups.entries()) {
+    const members = positions.map(i => ({ applePhotoId: photos[i]!.applePhotoId, r2Key: photos[i]!.applePhotoId }));
+    const group = await repo.upsertPendingGroup({
+      id: crypto.randomUUID(), importRunId: run.id, ordinal, groupHash: await computeGroupHash(sourceAlbumId, members),
+      firstPhotoId: members[0]!.applePhotoId, lastPhotoId: members.at(-1)!.applePhotoId, photos: members,
+    });
+    await repo.setGroupState(group.id, "failed", {
+      failureReason: ordinal === 3 ? "insufficient_product_photos" : "confirmed_group_membership_changed",
+    });
+  }
+  await repo.finalizeImportRun({ ...run, status: "completed_with_failures", checkpointPosition: 37, orphanPhotoCount: 0 });
+  return { ...setup, photos, repo, runId: run.id };
+}
+
+it("prepares only the 132 new photos after four failed QR validation groups", async () => {
+  const { env, start, prepare, photos, repo, source, download, runId } = await withFailedQrGroups();
+  // An old asset's position records when it was first seen, before later QR scans.
+  await env.DB.prepare("UPDATE photo_assets SET position=3 WHERE apple_photo_id='apple-4' AND import_run_id=?").bind(runId).run();
+  const batch = await start();
+  await prepare(batch, photos);
+  await finishManualPreparation(env, batch);
+  const expected = photos.slice(38).map(photo => photo.applePhotoId);
+  expect(download.mock.calls.map(([photo]) => photo.applePhotoId)).toEqual(expected);
+  expect((await manualPhotos(env.DB, batch)).map(row => row.apple_photo_id)).toEqual(expected);
+  expect(await repo.getCheckpoint(source.sourceAlbumId)).toBe(37);
+  expect(await env.DB.prepare("SELECT count(*) AS held FROM product_groups WHERE state='failed' AND import_run_id=?").bind(runId).first("held")).toBe(4);
+  const repeat = await start();
+  await prepare(repeat, photos);
+  expect(await manualPhotos(env.DB, repeat)).toEqual([]);
+}, 20000);
+
+it.each([
+  ["an active group", "UPDATE product_groups SET state='importing' WHERE import_run_id=? AND ordinal=2"],
+  ["an unknown failure", "UPDATE product_groups SET failure_reason=NULL WHERE import_run_id=? AND ordinal=2"],
+  ["an attempted write", "UPDATE product_groups SET attempt_count=1 WHERE import_run_id=? AND ordinal=2"],
+  ["an allocated product", "UPDATE product_groups SET product_id='A-12' WHERE import_run_id=? AND ordinal=2"],
+  ["a linked row", "UPDATE product_groups SET airtable_record_id='recOld' WHERE import_run_id=? AND ordinal=2"],
+  ["a create claim", "INSERT INTO airtable_create_claims SELECT id,'A-12','base','table' FROM product_groups WHERE import_run_id=? AND ordinal=2"],
+  ["missing members", "DELETE FROM product_group_image_members WHERE group_id IN (SELECT id FROM product_groups WHERE import_run_id=? AND ordinal=2)"],
+  ["a replaced member", "UPDATE product_group_image_members SET apple_photo_id='apple-7' WHERE ordinal=3 AND group_id IN (SELECT id FROM product_groups WHERE import_run_id=?)"],
+  ["missing history", "DELETE FROM photo_assets WHERE import_run_id=? AND apple_photo_id='apple-15'"],
+  ["a missing checkpoint", "DELETE FROM import_checkpoints WHERE source_album_id=(SELECT source_album_id FROM import_runs WHERE id=?)"],
+])("holds manual preparation when prior QR history has %s", async (_, change) => {
+  const { env, start, prepare, photos, download, runId } = await withFailedQrGroups();
+  expect((await env.DB.prepare(change).bind(runId).run()).meta.changes).toBeGreaterThan(0);
+  const batch = await start();
+  await expect(prepare(batch, photos)).rejects.toMatchObject({ code: "manual_qr_history" });
+  expect(download).not.toHaveBeenCalled();
+  expect(await manualPhotos(env.DB, batch)).toEqual([]);
+});
+
+it("holds a new photo inserted among the old QR photos", async () => {
+  const { start, prepare, photos, download } = await withFailedQrGroups();
+  [photos[15]!.applePhotoId, photos[38]!.applePhotoId] = [photos[38]!.applePhotoId, photos[15]!.applePhotoId];
+  await expect(prepare(await start(), photos)).rejects.toMatchObject({ code: "manual_qr_history" });
+  expect(download).not.toHaveBeenCalled();
+});
+
 it("keeps earlier QR history out of a manual batch and releases a mixed batch on cancellation", async () => {
   const { env, start, prepare, makePhotos, download, marker, source } = await fixture();
   const past = crypto.randomUUID();
@@ -737,7 +824,9 @@ it.each(["legacy", "upgraded"] as const)("rescans contiguous gaps around retaine
   expect(await reserved(gap)).toEqual(photos.slice(qrCount, qrCount + 4).map(photo => photo.applePhotoId));
   const queued = await env.DB.prepare("SELECT result_json FROM line_result_outbox WHERE result_json LIKE ?")
     .bind(`%${gap.id}%`).first<string>("result_json");
-  expect(queued).toContain("ส่ง /upload อีกครั้ง");
+  expect(JSON.parse(queued!).messages[0].contents.body.contents).toContainEqual(
+    expect.objectContaining({ type: "text", text: "ส่ง /upload อีกครั้งเพื่อจัดกลุ่มรูปชุดถัดไป" }),
+  );
   const later = await start();
   await prepare(later, photos);
   await finishManualPreparation(env, later);

@@ -51,7 +51,7 @@ function uploadResultReply(result: UploadTriggerResult, publicBaseUrl: string): 
     case "started":
       return uploadStartCard(result.importRunId, publicBaseUrl);
     case "preparing_manual":
-      return "กำลังเตรียมรูปสำหรับจัดกลุ่ม เมื่อพร้อมแล้ว ลิงก์จะมากับข้อความถัดไปในกลุ่ม";
+      return "⚙️ กำลังเตรียมรูปสำหรับจัดกลุ่ม...";
     case "already_running":
       return "⚠️ มีงานนำเข้ากำลังทำงานอยู่";
     case "busy":

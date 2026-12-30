@@ -1,4 +1,3 @@
-import "@fontsource-variable/geist";
 import { useMemo } from "react";
 import { CalendarClock, CircleDot, Hash, Truck, User } from "@keyline-icons/react";
 import { Pill, type Column } from "./components/panelo-ui/blocks/tables/two/columns";

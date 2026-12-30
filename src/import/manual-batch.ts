@@ -1,4 +1,5 @@
 import { validateReplyMessages } from "../line/client";
+import { manualUploadReadyCard } from "../line/upload-card";
 import type { TerminalResultV1 } from "../line/reply-types";
 import type { Env } from "../env";
 import type { ImageSource } from "../icloud/types";
@@ -10,6 +11,7 @@ import { importWorkflowId, sha256Hex } from "../shared/ids";
 import { OperationalError } from "../shared/errors";
 import { renderAirtablePreview } from "./preview";
 import { isCaptureEligible } from "./capture-cutoff";
+import { computeGroupHash } from "./grouping";
 import type { ImportServiceDeps } from "./service";
 import type { ManualBatchState } from "./manual-types";
 
@@ -184,17 +186,63 @@ async function retainedBatches(db: D1Database, albumId: string) {
 
 async function selectPhotos(db: D1Database, batch: ManualBatch, source: ImageSource) {
   const photos = await orderedManualAlbum(batch, source);
-  const [{ results: history }, retained, checkpoint, held] = await Promise.all([
+  type HeldMember = {
+    id: string;
+    run_status: string;
+    state: string;
+    failure_reason: string | null;
+    attempt_count: number;
+    product_id: string | null;
+    airtable_record_id: string | null;
+    claim_group_id: string | null;
+    group_hash: string;
+    first_photo_id: string;
+    last_photo_id: string;
+    ordinal: number | null;
+    apple_photo_id: string | null;
+    marker_kind: string | null;
+  };
+  const [{ results: history }, retained, checkpoint, { results: held }] = await Promise.all([
     db.prepare("SELECT apple_photo_id FROM photo_assets WHERE source_album_id=?").bind(batch.album_id).all<{ apple_photo_id: string }>(),
     retainedBatches(db, batch.album_id),
     db.prepare("SELECT last_position FROM import_checkpoints WHERE source_album_id=?").bind(batch.album_id).first<{ last_position: number }>(),
-    db.prepare(`SELECT 1 FROM product_groups g JOIN import_runs r ON r.id=g.import_run_id
+    db.prepare(`SELECT g.id,r.status AS run_status,g.state,g.failure_reason,g.attempt_count,g.product_id,
+      g.airtable_record_id,c.group_id AS claim_group_id,g.group_hash,g.first_photo_id,g.last_photo_id,
+      m.ordinal,m.apple_photo_id,
+      COALESCE(a.marker_kind,CASE WHEN a.is_marker=1 THEN 'product_start' WHEN a.is_marker=0 THEN 'none' END) AS marker_kind
+      FROM product_groups g JOIN import_runs r ON r.id=g.import_run_id
+      LEFT JOIN airtable_create_claims c ON c.group_id=g.id
+      LEFT JOIN product_group_image_members m ON m.group_id=g.id
+      LEFT JOIN photo_assets a ON a.source_album_id=r.source_album_id AND a.apple_photo_id=m.apple_photo_id
       WHERE r.source_album_id=? AND g.state!='succeeded'
-      AND NOT EXISTS (SELECT 1 FROM manual_upload_batches b WHERE b.import_run_id=r.id) LIMIT 1`).bind(batch.album_id).first(),
+      AND NOT EXISTS (SELECT 1 FROM manual_upload_batches b WHERE b.import_run_id=r.id)
+      ORDER BY g.id,m.ordinal`).bind(batch.album_id).all<HeldMember>(),
   ]);
-  if (held) throw new OperationalError("manual_qr_history", "Resolve earlier QR imports before preparing a manual batch", false);
-  checkRetainedOrder(photos, retained);
   const qr = new Set(history.map(row => row.apple_photo_id));
+  if (held.length) {
+    if (!checkpoint || checkpoint.last_position < 0 || qr.size !== checkpoint.last_position + 1 ||
+      photos.length < qr.size || photos.slice(0, qr.size).some(photo => !qr.has(photo.applePhotoId))) {
+      throw new OperationalError("manual_qr_history", "Resolve earlier QR imports before preparing a manual batch", false);
+    }
+    const groups = new Map<string, HeldMember[]>();
+    for (const row of held) {
+      if (!groups.has(row.id)) groups.set(row.id, []);
+      groups.get(row.id)!.push(row);
+    }
+    for (const members of groups.values()) {
+      const group = members[0]!;
+      if (group.run_status !== "completed_with_failures" || group.state !== "failed" ||
+        !["confirmed_group_membership_changed", "insufficient_product_photos"].includes(group.failure_reason ?? "") ||
+        group.attempt_count !== 0 || group.product_id !== null || group.airtable_record_id !== null || group.claim_group_id !== null ||
+        members.some((member, index) => member.ordinal !== index || !member.apple_photo_id || !qr.has(member.apple_photo_id) ||
+          member.marker_kind !== (index === 0 ? "product_start" : "none")) ||
+        group.apple_photo_id !== group.first_photo_id || members.at(-1)!.apple_photo_id !== group.last_photo_id ||
+        await computeGroupHash(batch.album_id, members.map(member => ({ applePhotoId: member.apple_photo_id! }))) !== group.group_hash) {
+        throw new OperationalError("manual_qr_history", "Resolve earlier QR imports before preparing a manual batch", false);
+      }
+    }
+  }
+  checkRetainedOrder(photos, retained);
   const reserved = new Set(retained.flat().map(row => row.apple_photo_id));
   const cutoff = manualContext(batch).importSource.cutoff;
   const eligible = photos.filter(photo => isCaptureEligible(photo.captureAt, cutoff));
@@ -270,14 +318,18 @@ export async function finishManualPreparation(env: Env, batch: ManualBatch, erro
   if (latest?.state !== "preparing") return;
   if (!error && photos.some(photo => !photo.original_key)) throw new Error("manual_preview_incomplete");
   const state = error ? "failed" : photos.length ? "editing" : "empty";
-  const message = state === "editing"
-    ? `รูปพร้อมจัดกลุ่มแล้ว (${photos.length} รูป)\n${batch.web_origin}/upload/${batch.id}${latest.has_more_photos ? "\nส่ง /upload อีกครั้งเพื่อจัดกลุ่มรูปชุดถัดไป" : ""}`
-    : state === "empty" ? "ไม่มีรูปใหม่สำหรับจัดกลุ่ม"
-    : `เตรียมรูปไม่สำเร็จ (${error}) เปิดชุดนี้เพื่อยกเลิกและสแกนใหม่\n${batch.web_origin}/upload/${batch.id}`;
   const current = await loadSettingsSnapshot(env);
+  const batchUrl = `${batch.web_origin}/upload/${batch.id}`;
+  const message = state === "editing"
+    ? manualUploadReadyCard(photos.length, batchUrl, current.config.publicBaseUrl, !!latest.has_more_photos)
+    : {
+        type: "text" as const,
+        text: state === "empty" ? "ไม่มีรูปใหม่สำหรับจัดกลุ่ม"
+          : `เตรียมรูปไม่สำเร็จ (${error}) เปิดชุดนี้เพื่อยกเลิกและสแกนใหม่\n${batchUrl}`,
+      };
   const result: TerminalResultV1 = {
     schemaVersion: 1, kind: "import", runId: batch.import_run_id, generation: 1, notificationCycle: 1,
-    outcome: error ? "failed" : "success", messages: [{ type: "text", text: message }],
+    outcome: error ? "failed" : "success", messages: [message],
   };
   validateReplyMessages(result.messages);
   const now = clock.now();
