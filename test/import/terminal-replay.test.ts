@@ -13,7 +13,8 @@ it('replays an ambiguous finalization and delivers the committed result once', a
   await db.prepare("INSERT INTO import_runs(id,source_album_id,trigger,status,started_at,settings_context_json) VALUES (?,?,'line','running','2026-09-01T09:00:00.000Z',?)").bind(runId,runId,JSON.stringify(context)).run();
   const groupIdRow = crypto.randomUUID();
   await db.prepare("INSERT INTO product_groups(id,import_run_id,ordinal,group_hash,state,product_id,airtable_record_id,first_photo_id,last_photo_id,created_at,updated_at) VALUES (?,?,1,?,'succeeded','A-501','rec1','p1','p2','now','now')").bind(groupIdRow,runId,groupIdRow).run();
-  const sequenceBefore = await db.prepare('SELECT * FROM sequences ORDER BY name').all();
+  const readSequences = async () => (await db.prepare('SELECT * FROM sequences ORDER BY name').all()).results;
+  const sequenceBefore = await readSequences();
   const fetchSpy = vi.spyOn(globalThis, 'fetch');
   const cache = new Map<string, unknown>([['settings-context', context], ['download-and-group', { pendingGroups: [{groupRowId:groupIdRow}], orphanRange: null, checkpointPosition: 7 }], [`process-group-${groupIdRow}`, {outcome:'succeeded',productId:'A-501'}]]);
   let crash = true;
@@ -38,7 +39,7 @@ it('replays an ambiguous finalization and delivers the committed result once', a
   expect(requests).toHaveLength(1);
   expect(requests[0].messages).toHaveLength(1);
   expect((await db.prepare('SELECT * FROM product_groups WHERE import_run_id=?').bind(runId).all()).results).toHaveLength(1);
-  expect(await db.prepare('SELECT * FROM sequences ORDER BY name').all()).toEqual(sequenceBefore);
+  expect(await readSequences()).toEqual(sequenceBefore);
   expect(fetchSpy).not.toHaveBeenCalled();
   fetchSpy.mockRestore();
 });
