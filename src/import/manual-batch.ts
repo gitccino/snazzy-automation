@@ -2,7 +2,7 @@ import { validateReplyMessages } from "../line/client";
 import { manualUploadReadyCard } from "../line/upload-card";
 import type { TerminalResultV1 } from "../line/reply-types";
 import type { Env } from "../env";
-import type { ImageSource } from "../icloud/types";
+import type { ImageSource, SourcePhoto } from "../icloud/types";
 import { serializeContext, parseContext } from "../db/execution-context-repository";
 import type { OperationContext } from "../settings/schema";
 import { captureICloudImportSource } from "../settings/icloud-source";
@@ -159,7 +159,7 @@ async function orderedManualAlbum(batch: ManualBatch, source: ImageSource) {
   return photos;
 }
 
-function checkRetainedOrder(photos: Awaited<ReturnType<typeof orderedManualAlbum>>, reserved: ManualPhoto[][]) {
+function checkRetainedOrder(photos: SourcePhoto[], reserved: ManualPhoto[][]) {
   const byId = new Map(photos.map(photo => [photo.applePhotoId, photo]));
   for (const rows of reserved) {
     const first = byId.get(rows[0]!.apple_photo_id);
@@ -170,6 +170,23 @@ function checkRetainedOrder(photos: Awaited<ReturnType<typeof orderedManualAlbum
     }
   }
   return byId;
+}
+
+// Before reserving ordinals, allow a fresh scan only when the original sequence
+// is intact and iCloud has inserted new photos. Signed download URLs may rotate.
+function checkAlbumSync(initial: SourcePhoto[], refreshed: SourcePhoto[], retained: ManualPhoto[][]) {
+  let matched = 0;
+  for (const photo of refreshed) {
+    const previous = initial[matched];
+    if (previous && previous.applePhotoId === photo.applePhotoId && previous.captureAt === photo.captureAt) matched++;
+  }
+  if (matched !== initial.length) {
+    throw new OperationalError("manual_photo_changed", "Album photos disappeared or changed during preparation", false);
+  }
+  if (refreshed.length > initial.length) {
+    checkRetainedOrder(refreshed, retained);
+    throw new OperationalError("manual_album_syncing", "New photos arrived while iCloud was syncing", true);
+  }
 }
 
 async function retainedBatches(db: D1Database, albumId: string) {
@@ -252,7 +269,9 @@ async function selectPhotos(db: D1Database, batch: ManualBatch, source: ImageSou
     throw new OperationalError("manual_qr_history", "New photos overlap or precede earlier album history", false);
   }
   const gap = candidates.findIndex((photo, index) => index > 0 && photo.position !== candidates[index - 1]!.position + 1);
-  return { photos: gap === -1 ? candidates : candidates.slice(0, gap), hasMore: gap !== -1 };
+  const refreshed = await orderedManualAlbum(batch, source);
+  checkAlbumSync(photos, refreshed, retained);
+  return { photos: gap === -1 ? candidates : candidates.slice(0, gap), hasMore: gap !== -1, refreshed };
 }
 
 type ManualPreviewDeps = Pick<ImportServiceDeps, "imageSource" | "marker" | "assets">;
@@ -276,20 +295,19 @@ export async function prepareManualPreviewChunk(env: Env, batch: ManualBatch, de
   if (range?.expectedCount !== undefined && reserved.length !== range.expectedCount) {
     throw new OperationalError("manual_photo_changed", "The frozen photo count changed", false);
   }
-  if (!reserved.length) {
-    const { photos, hasMore } = await selectPhotos(env.DB, batch, deps.imageSource);
-    if (photos.length) {
-      await env.DB.batch([
-        env.DB.prepare(`INSERT INTO manual_upload_photos (batch_id,album_id,apple_photo_id,ordinal,capture_at)
-          SELECT ?,?,json_extract(value,'$.applePhotoId'),CAST(key AS INTEGER),json_extract(value,'$.captureAt') FROM json_each(?)`)
-          .bind(batch.id, batch.album_id, JSON.stringify(photos.map(({ applePhotoId, captureAt }) => ({ applePhotoId, captureAt })))),
-        env.DB.prepare("UPDATE manual_upload_batches SET has_more_photos=? WHERE id=?").bind(Number(hasMore), batch.id),
-      ]);
-      reserved = await manualPhotos(env.DB, batch);
-    }
+  const selection = reserved.length ? null : await selectPhotos(env.DB, batch, deps.imageSource);
+  if (selection) {
+    const { photos, hasMore } = selection;
+    if (!photos.length) return 0;
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO manual_upload_photos (batch_id,album_id,apple_photo_id,ordinal,capture_at)
+        SELECT ?,?,json_extract(value,'$.applePhotoId'),CAST(key AS INTEGER),json_extract(value,'$.captureAt') FROM json_each(?)`)
+        .bind(batch.id, batch.album_id, JSON.stringify(photos.map(({ applePhotoId, captureAt }) => ({ applePhotoId, captureAt })))),
+      env.DB.prepare("UPDATE manual_upload_batches SET has_more_photos=? WHERE id=?").bind(Number(hasMore), batch.id),
+    ]);
+    reserved = await manualPhotos(env.DB, batch);
   }
-  if (!reserved.length) return 0;
-  const photos = await orderedManualAlbum(batch, deps.imageSource);
+  const photos = selection?.refreshed ?? await orderedManualAlbum(batch, deps.imageSource);
   const byId = checkRetainedOrder(photos, await retainedBatches(env.DB, batch.album_id));
   const rows = range ? reserved.slice(range.offset, range.offset + manualPreviewChunkSize) : reserved;
   for (const row of rows) {
@@ -325,7 +343,9 @@ export async function finishManualPreparation(env: Env, batch: ManualBatch, erro
     : {
         type: "text" as const,
         text: state === "empty" ? "ไม่มีรูปใหม่สำหรับจัดกลุ่ม"
-          : `เตรียมรูปไม่สำเร็จ (${error}) เปิดชุดนี้เพื่อยกเลิกและสแกนใหม่\n${batchUrl}`,
+          : error === "manual_album_syncing" && !photos.length
+            ? "iCloud ยังซิงก์รูปอยู่ รอให้ซิงก์เสร็จแล้วส่ง /upload อีกครั้ง"
+            : `เตรียมรูปไม่สำเร็จ (${error}) เปิดชุดนี้เพื่อยกเลิกและสแกนใหม่\n${batchUrl}`,
       };
   const result: TerminalResultV1 = {
     schemaVersion: 1, kind: "import", runId: batch.import_run_id, generation: 1, notificationCycle: 1,

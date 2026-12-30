@@ -105,7 +105,7 @@ async function fixture(format: "legacy" | "upgraded" = "legacy", lineGroupId = g
     stopWorkflow: () => { workflowStatus = "terminated"; } };
 }
 
-type PreviewControl = "retry" | "order" | "qr" | "policy" | "invalid-preview" | "exhausted"
+type PreviewControl = "retry" | "order" | "qr" | "policy" | "invalid-preview" | "exhausted" | "sync" | "growing"
   | { status: number; persistent?: boolean; album?: boolean };
 
 async function previewWorkflowFixture(control: PreviewControl, count = 132, format: "legacy" | "upgraded" = "legacy") {
@@ -116,6 +116,11 @@ async function previewWorkflowFixture(control: PreviewControl, count = 132, form
   const downloads: Array<{ ordinal: number; version: number }> = [];
   const writes = new Map<string, number>();
   let version = 0;
+  const visiblePhotos = (scan: number) => {
+    if (control === "sync" && scan === 1) return photos.filter(photo => [0, 2, 4, 5, 6].includes(photo.position));
+    if (control === "growing") return photos.slice(0, scan);
+    return photos;
+  };
   let currentOrdinal = -1;
   let previewThrottled = false;
   const denial = typeof control === "object" ? control : undefined;
@@ -129,7 +134,7 @@ async function previewWorkflowFixture(control: PreviewControl, count = 132, form
     if (url.hostname === "p01-sharedstreams.icloud.com" && url.pathname.endsWith("/webstream")) {
       if (denyAlbum()) return new Response(null, { status: 403 });
       const changed = control === "order" && downloads.length >= 40;
-      return Response.json({ photos: photos.map(({ applePhotoId, captureAt, position }) => ({
+      return Response.json({ photos: visiblePhotos(version + 1).map(({ applePhotoId, captureAt, position }) => ({
         photoGuid: applePhotoId,
         dateCreated: changed && (position === 50 || position === 51) ? photos[position === 50 ? 51 : 50]!.captureAt : captureAt,
         derivatives: { "2048": { checksum: applePhotoId } },
@@ -156,7 +161,7 @@ async function previewWorkflowFixture(control: PreviewControl, count = 132, form
       const pageSize = 50;
       return Response.json({
         continuationMarker: offset + pageSize < photos.length ? String(offset + pageSize) : undefined,
-        records: photos.slice(offset, offset + pageSize).reverse().flatMap(({ applePhotoId, captureAt, position }) => [
+        records: visiblePhotos(version).slice(offset, offset + pageSize).reverse().flatMap(({ applePhotoId, captureAt, position }) => [
           { recordType: "CPLAsset", recordName: applePhotoId, fields: {
             assetDate: { value: Date.parse(captureAt!) }, masterRef: { value: { recordName: `master-${position}` } },
           } },
@@ -260,6 +265,39 @@ async function previewWorkflowFixture(control: PreviewControl, count = 132, form
     .bind(lineGroupId).all<{ result_json: string }>().then(rows => rows.results.map(row => JSON.parse(row.result_json)));
   return { env, batch, photos, run, outbox, attempts, downloads, writes, original, preview, fetcher };
 }
+
+it.each(["legacy", "upgraded"] as const)("retries %s iCloud sync before reserving the full eight photos", async format => {
+  const { env, batch, photos, run, outbox, attempts, downloads } = await previewWorkflowFixture("sync", 8, format);
+  await run();
+  expect(attempts).toEqual(["prepare-manual-previews-0", "prepare-manual-previews-0", "queue-manual-preview-result"]);
+  expect((await manualPhotos(env.DB, batch)).map(row => row.apple_photo_id)).toEqual(photos.map(photo => photo.applePhotoId));
+  expect(downloads.map(photo => photo.ordinal)).toEqual(photos.map(photo => photo.position));
+  expect(await outbox()).toMatchObject([{ outcome: "success", messages: [{ type: "flex", altText: "รูปพร้อมจัดกลุ่มแล้ว (8 รูป)" }] }]);
+});
+
+it("stops without reservations after three retries when iCloud keeps adding photos", async () => {
+  const { env, batch, run, outbox, attempts, downloads } = await previewWorkflowFixture("growing", 8);
+  await run();
+  expect(attempts).toEqual([...Array(4).fill("prepare-manual-previews-0"), "queue-manual-preview-result"]);
+  expect(await manualPhotos(env.DB, batch)).toEqual([]);
+  expect(downloads).toEqual([]);
+  expect(await readManualBatch(env.DB, batch.import_run_id)).toMatchObject({ state: "failed", error_code: "manual_album_syncing" });
+  expect(await outbox()).toMatchObject([{ outcome: "failed", messages: [{
+    text: "iCloud ยังซิงก์รูปอยู่ รอให้ซิงก์เสร็จแล้วส่ง /upload อีกครั้ง",
+  }] }]);
+});
+
+it("refuses to retry a sync that also loses a photo or changes its capture time", async () => {
+  const { env, start, makePhotos, prepare, download } = await fixture();
+  const batch = await start();
+  const photos = makePhotos(8);
+  for (const change of [{ applePhotoId: "replacement" }, { captureAt: photos[7]!.captureAt }]) {
+    const refreshed = photos.map((photo, index) => index === 2 ? { ...photo, ...change } : photo);
+    await expect(prepare(batch, photos.slice(0, 5), refreshed)).rejects.toMatchObject({ code: "manual_photo_changed", retryable: false });
+  }
+  expect(await manualPhotos(env.DB, batch)).toEqual([]);
+  expect(download).not.toHaveBeenCalled();
+});
 
 it.each([
   [132, "legacy", [0, 40, 80, 80, 120, 120, 120]],
@@ -816,7 +854,9 @@ it.each(["legacy", "upgraded"] as const)("rescans contiguous gaps around retaine
   download.mockClear();
   await expect(prepare(gap, inserted(qrCount + 5))).rejects.toMatchObject({ code: "manual_photo_changed" });
   expect(await manualPhotos(env.DB, gap)).toEqual([]);
-  await expect(prepare(gap, photos, inserted(qrCount + 1))).rejects.toMatchObject({ code: "manual_photo_changed" });
+  await expect(prepare(gap, photos, inserted(qrCount + 5))).rejects.toMatchObject({ code: "manual_photo_changed", retryable: false });
+  await expect(prepare(gap, photos, inserted(qrCount + 1))).rejects.toMatchObject({ code: "manual_album_syncing", retryable: true });
+  expect(await manualPhotos(env.DB, gap)).toEqual([]);
   expect(download).not.toHaveBeenCalled();
   await prepare(gap, photos);
   await finishManualPreparation(env, gap);
