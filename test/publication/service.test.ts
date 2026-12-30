@@ -193,6 +193,7 @@ describe("publication stages", () => {
   beforeEach(async () => {
     await env.DB.exec("DELETE FROM publication_product_cache");
     await env.DB.exec("DELETE FROM publication_cleanup_intents");
+    await env.DB.exec("DELETE FROM publication_google_write_evidence");
     await env.DB.exec("DELETE FROM publication_jobs");
   });
 
@@ -533,8 +534,27 @@ describe("publication stages", () => {
     expect(deps.notify).toHaveBeenCalledWith(expect.stringContaining("2 กันยายน 2569"), expect.objectContaining({ type: "bubble" }), expect.any(String));
   });
 
-  it("discovers and deletes an orphan copy during exhaustion cleanup", async () => {
+  it("marks a tracked failure before the first Google write without requiring Drive authentication", async () => {
     await seedJob();
+    await env.DB.exec("INSERT INTO publication_google_write_evidence VALUES ('rec-run-1',1,1,'tracking',1)");
+    const fetcher = vi.fn<Fetcher>().mockResolvedValueOnce(json({}));
+    await failPublicationAfterExhaustion(baseDeps({ fetcher }), "rec-run-1", "Caption failure", null);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(fetcher.mock.calls[0]![1]?.body)).fields.Status).toBe("Failed");
+    expect(await job()).toMatchObject({ state: "failed" });
+  });
+
+  it("rejects an earlier notification cycle before recording failure", async () => {
+    await seedJob();
+    const deps = baseDeps({ copyOwner: { workflowId: "corr-1", notificationCycle: 2 } });
+    await expect(failPublicationAfterExhaustion(deps, "rec-run-1", "Caption failure", null))
+      .rejects.toMatchObject({ code: "publication_generation_stale" });
+    expect(await job()).toMatchObject({ state: "generating" });
+  });
+
+  it.each([false, true])("discovers and deletes an orphan copy during exhaustion cleanup (tracked=%s)", async tracked => {
+    await seedJob();
+    if (tracked) await env.DB.exec("INSERT INTO publication_google_write_evidence VALUES ('rec-run-1',1,1,'may_have_written',1)");
     const fetcher = vi.fn<Fetcher>().mockResolvedValueOnce(token()).mockResolvedValueOnce(json({ files: [{ id: "orphan-doc" }] }))
       .mockResolvedValueOnce(new Response(null, { status: 204 })).mockResolvedValueOnce(json({}));
     const deps = baseDeps({ fetcher });

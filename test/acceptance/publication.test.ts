@@ -125,6 +125,7 @@ function publicationFixture(products = [product("A-1001")], fixtureRunId = runId
     status: "Ready" as PublicationRunStatus,
     docs: new Map<string, { text: string; name: string; owner?: string }>(),
     nextDoc: 1,
+    pendingPreviewReads: 0,
     loseCopyResponse: false,
     loseFillResponse: false,
     batchFailureStatus: 0,
@@ -177,6 +178,15 @@ function publicationFixture(products = [product("A-1001")], fixtureRunId = runId
         });
         const item = products.find(p => url.pathname.endsWith(`/tblProducts/${p.airtableRecordId}`));
         if (item && !attachments.has(item.airtableRecordId)) attachments.set(item.airtableRecordId, initialAttachments(item));
+        if (item && request.method === "GET" && state.pendingPreviewReads > 0) {
+          const images = attachments.get(item.airtableRecordId)!;
+          if (images[0]?.id.startsWith("preview-")) {
+            state.pendingPreviewReads--;
+            return Response.json({ id: item.airtableRecordId, fields: {
+              "Product ID": item.productId, "Product Images": images.map(({ id, filename, url }) => ({ id, filename, url })),
+            } });
+          }
+        }
         if (item && request.method === "GET") return Response.json({ id: item.airtableRecordId, fields: {
           "Product ID": item.productId, "Product Images": attachments.get(item.airtableRecordId),
         } });
@@ -694,6 +704,16 @@ describe("publication acceptance", () => {
     expect(fixture.state.errorSummary).toBeNull();
   });
 
+  it("waits for Airtable to ingest previews without sending a second image patch", async () => {
+    const fixture = publicationFixture();
+    fixture.state.pendingPreviewReads = 1;
+    fixture.deps.config = { ...fixture.deps.config, publicationRetryLimit: 0 };
+    await fixture.run();
+    expect(fixture.state.pendingPreviewReads).toBe(0);
+    expect(fixture.state.status).toBe("Generated");
+    expect(fixture.calls.filter(c => c.method === "PATCH" && "Product Images" in ((c.body.fields ?? {}) as object))).toHaveLength(1);
+  });
+
   it("places the first four Airtable-ordered images in the white 1080-square collage and reuses its private cache", async () => {
     const fixture = publicationFixture();
     await fixture.run();
@@ -731,7 +751,7 @@ describe("publication acceptance", () => {
     expect(fixture.create).toHaveBeenCalledTimes(1);
     expect(prepared.outputs).toHaveLength(22);
     const request = fixture.create.mock.calls[0]![0];
-    expect(request).toMatchObject({ model: "claude-opus-5", thinking: { type: "adaptive" }, tool_choice: { type: "tool", name: "submit_captions" } });
+    expect(request).toMatchObject({ model: "claude-opus-5", thinking: { type: "adaptive" }, tool_choice: { type: "auto" } });
     const prompt = request.messages[0].content as string;
     expect(prompt.match(/^Product ID: A-\d+$/gm)).toEqual(Array.from({ length: 22 }, (_, i) => `Product ID: A-${1001 + i}`));
     expect(prompt).not.toMatch(/assets\/|https:\/\//);

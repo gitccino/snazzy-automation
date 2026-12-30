@@ -20,6 +20,7 @@ import type { Clock } from "../shared/time";
 import { OperationalError } from "../shared/errors";
 import {
   admitPublicationGoogleCopy,
+  failBeforeGoogleWrite,
   admitPublicationCleanup,
   acquireOrResumeJob,
   readPublicationJob,
@@ -753,9 +754,16 @@ export async function failPublicationAfterExhaustion(
       false,
     );
   if (job.state === "succeeded") return;
+  if (deps.copyOwner && (job.correlationId !== deps.copyOwner.workflowId ||
+      job.notificationCycle !== deps.copyOwner.notificationCycle)) {
+    throw new OperationalError("publication_generation_stale", "Publication failure owner is stale", false);
+  }
+  const failedBeforeWrite = job.state === "generating" && deps.copyOwner &&
+    await failBeforeGoogleWrite(deps.db, deps.clock, publicationRunId, generation, deps.copyOwner);
   // Only a generating job could have created a copy. Validation failures must
   // not initiate Google discovery; a failed row already completed its cleanup.
   if (
+    !failedBeforeWrite &&
     !job.finalizationJson &&
     job.state !== "failed" &&
     (job.tempDocId || job.state === "generating")
@@ -800,14 +808,9 @@ export async function failPublicationAfterExhaustion(
       );
     }
   }
-  await setJobState(
-    deps.db,
-    deps.clock,
-    publicationRunId,
-    "failed",
-    undefined,
-    generation,
-  );
+  if (!failedBeforeWrite) {
+    await setJobState(deps.db, deps.clock, publicationRunId, "failed", undefined, generation);
+  }
   await markRunFailed(
     deps.fetcher,
     deps.config,
