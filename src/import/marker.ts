@@ -44,6 +44,7 @@ export interface MarkerDetector {
 
 export function createMarkerDetector(
   images: MarkerImagesBinding,
+  checkResponse?: (response: Response) => void,
 ): MarkerDetector {
   return {
     async detect(bytes) {
@@ -61,7 +62,9 @@ export function createMarkerDetector(
           fit: "contain",
         })
         .output({ format: "image/jpeg" });
-      const normalized = new Uint8Array(await result.response().arrayBuffer());
+      const response = result.response();
+      checkResponse?.(response);
+      const normalized = new Uint8Array(await response.arrayBuffer());
       return detectMarkerImage(normalized);
     },
   };

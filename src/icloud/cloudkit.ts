@@ -1,7 +1,8 @@
 import { z } from "zod";
-import type { AlbumSnapshot, ImageSource, SourcePhoto } from "./types";
+import type { AlbumSnapshot, ImageSource, PhotoDownloadOptions, SourcePhoto } from "./types";
 import { OperationalError } from "../shared/errors";
 import { safeFetch, type Fetcher } from "../shared/http";
+import { fetchICloudPhoto } from "./download";
 
 const ZoneSchema = z.object({
   zoneName: z.string().min(1),
@@ -59,9 +60,12 @@ export function createCloudKitClient(
   fetcher: Fetcher,
   sourceAlbumIdPromise: Promise<string>,
 ): ImageSource {
-  async function request(url: URL, init: RequestInit): Promise<Response> {
+  async function request(url: URL, init: RequestInit, downloadOptions?: PhotoDownloadOptions): Promise<Response> {
     // Workers supports manual/follow; reject redirects without forwarding credentials.
-    const response = await safeFetch(url.toString(), { ...init, redirect: "manual" }, { fetcher });
+    const requestInit: RequestInit = { ...init, redirect: "manual" };
+    const response = downloadOptions
+      ? await fetchICloudPhoto(url.toString(), requestInit, { fetcher }, downloadOptions)
+      : await safeFetch(url.toString(), requestInit, { fetcher });
     if (response.status >= 300 && response.status < 400) {
       fail("icloud_unexpected_redirect", "iCloud returned an unexpected redirect");
     }
@@ -179,9 +183,9 @@ export function createCloudKitClient(
     return { sourceAlbumId, fetchedAt: new Date().toISOString(), photos };
   }
 
-  async function download(photo: SourcePhoto): Promise<Response> {
+  async function download(photo: SourcePhoto, options?: PhotoDownloadOptions): Promise<Response> {
     const url = appleUrl(photo.derivativeUrl, "asset");
-    return request(url, {});
+    return request(url, {}, options);
   }
 
   return { getSnapshot, download };

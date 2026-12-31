@@ -31,3 +31,5 @@ export default {
 } satisfies ExportedHandler<Env>;
 
 export { LineMutationFollowupWorkflow } from "./line/mutation-followup-workflow";
+
+export { ManualUploadService } from "./import/manual-entrypoint";

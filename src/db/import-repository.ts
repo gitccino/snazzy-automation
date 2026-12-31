@@ -43,6 +43,8 @@ export interface ImportRepository {
   claimImportScan(id: string): Promise<boolean>;
   getImportScan(id: string): Promise<ScanPhoto[] | "incomplete" | null>;
   completeImportScan(id: string, photos: ScanPhoto[]): Promise<void>;
+  allocateManualProductId?(groupId: string, prefix: string): Promise<string>;
+  manualReservations?(albumId: string): Promise<string[]>;
   createImportRun(input: { id: string; sourceAlbumId: string; trigger: "cron" | "line" | "admin"; contextJson?: string }): Promise<void>;
   hasRunningImportRun(sourceAlbumId: string): Promise<boolean>;
   markImportRunStartFailed(id: string): Promise<void>;
@@ -77,7 +79,7 @@ export interface ImportRepository {
     ordinal: number;
     photos: GroupPhoto[];
   }): Promise<boolean>;
-  upsertPendingGroup(input: { id: string; importRunId: string; ordinal: number; groupHash: string; firstPhotoId: string; lastPhotoId: string; photos?: GroupPhoto[] }): Promise<ProductGroupRow>;
+  upsertPendingGroup(input: { id: string; importRunId: string; ordinal: number; groupHash: string; firstPhotoId: string; lastPhotoId: string; photos?: GroupPhoto[]; manualApply?: { batchId: string; generation: number } }): Promise<ProductGroupRow>;
   claimAirtableCreate(input: { groupId: string; productId: string; baseId: string; tableId: string }): Promise<"acquired" | "existing" | "conflict">;
   setGroupState(id: string, state: ProductGroupState, patch?: Partial<{ productId: string | null; airtableRecordId: string; failureReason: string | null; attemptCount: number }>): Promise<void>;
 }
@@ -180,6 +182,26 @@ export function createImportRepository(db: D1Database, _ids: IdGenerator, clock:
       const result = await db.prepare("UPDATE import_runs SET scan_evidence_json = ? WHERE id = ? AND scan_evidence_json = ?").bind(JSON.stringify(photos), id, '"incomplete"').run();
       if (result.meta.changes !== 1) throw new Error("Import scan claim lost");
     },
+    async allocateManualProductId(groupId, prefix) {
+      await db.batch([
+        db.prepare(`UPDATE product_groups SET product_id=? || '-' || (
+          SELECT next_value FROM sequences WHERE name='product_id' AND bootstrapped_at IS NOT NULL
+        ),state='importing',updated_at=? WHERE id=? AND product_id IS NULL
+          AND EXISTS (SELECT 1 FROM sequences WHERE name='product_id' AND bootstrapped_at IS NOT NULL)
+          AND EXISTS (SELECT 1 FROM manual_upload_batches b WHERE b.import_run_id=product_groups.import_run_id AND b.state='applying')`)
+          .bind(prefix, clock.now().toISOString(), groupId),
+        db.prepare("UPDATE sequences SET next_value=next_value+1 WHERE name='product_id' AND changes()=1"),
+      ]);
+      const row = await db.prepare("SELECT product_id FROM product_groups WHERE id=?").bind(groupId).first<{product_id: string | null}>();
+      if (!row?.product_id) throw new Error("manual_product_id_unavailable");
+      return row.product_id;
+    },
+
+    async manualReservations(albumId) {
+      return (await db.prepare("SELECT apple_photo_id FROM manual_upload_photos WHERE album_id=?")
+        .bind(albumId).all<{apple_photo_id: string}>()).results.map(row => row.apple_photo_id);
+    },
+
     async createImportRun({ id, sourceAlbumId, trigger, contextJson }) {
       await db
         .prepare(`INSERT INTO import_runs (id, source_album_id, trigger, status, started_at, settings_context_json) VALUES (?, ?, ?, 'running', ?, ?)`)
@@ -448,10 +470,12 @@ export function createImportRepository(db: D1Database, _ids: IdGenerator, clock:
 
     async upsertPendingGroup(input) {
       const now = clock.now().toISOString();
-      await db
+      const written = await db
         .prepare(
           `INSERT INTO product_groups (id, import_run_id, ordinal, group_hash, state, first_photo_id, last_photo_id, attempt_count, created_at, updated_at)
-           VALUES (?, ?, ?, ?, 'pending', ?, ?, 0, ?, ?)
+           SELECT ?, ?, ?, ?, 'pending', ?, ?, 0, ?, ?
+           WHERE ? IS NULL OR EXISTS (SELECT 1 FROM manual_upload_batches
+             WHERE id=? AND import_run_id=? AND state='applying' AND generation=?)
            ON CONFLICT(group_hash) DO UPDATE SET
              import_run_id = CASE WHEN product_groups.state = 'succeeded' THEN product_groups.import_run_id ELSE excluded.import_run_id END,
              ordinal = excluded.ordinal,
@@ -480,8 +504,10 @@ export function createImportRepository(db: D1Database, _ids: IdGenerator, clock:
                THEN NULL ELSE product_groups.failure_reason END,
              updated_at = excluded.updated_at`,
         )
-        .bind(input.id, input.importRunId, input.ordinal, input.groupHash, input.firstPhotoId, input.lastPhotoId, now, now)
+        .bind(input.id, input.importRunId, input.ordinal, input.groupHash, input.firstPhotoId, input.lastPhotoId, now, now,
+          input.manualApply?.batchId ?? null, input.manualApply?.batchId ?? null, input.importRunId, input.manualApply?.generation ?? null)
         .run();
+      if (written.meta.changes !== 1) throw new Error("batch_changed");
       const row = toGroupRow(await db.prepare(`SELECT * FROM product_groups WHERE group_hash = ?`).bind(input.groupHash).first());
       if (input.photos?.length) {
         const wanted = input.photos.map(photo => ({ apple_photo_id: photo.applePhotoId, r2_key: photo.r2Key }));
@@ -590,6 +616,8 @@ export async function readImportVerificationGroupingCandidate(db: D1Database, ru
   const countedBefore = new Set(await countedIgnoreMarkerIds(db, row.source_album_id, runId));
   const countedIds: string[] = [];
   let markerId = '', ignoredGroupCount = 0, uncounted = false;
+  const reserved = await db.prepare("SELECT 1 FROM manual_upload_photos WHERE album_id=? LIMIT 1").bind(row.source_album_id).first();
+  if (reserved) return null;
   for (const photo of eligible) {
     const assets = (await db.prepare('SELECT * FROM photo_assets WHERE source_album_id=? AND apple_photo_id=?').bind(row.source_album_id, photo.applePhotoId).all()).results;
     if (assets.length !== 1) return null;

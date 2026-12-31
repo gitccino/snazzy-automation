@@ -1,12 +1,4 @@
-@font-face {
-  font-family: "Google Sans";
-  font-style: normal;
-  font-weight: 400 700;
-  font-display: swap;
-  src: url("/fonts/google-sans-latin.woff2") format("woff2");
-}
 [data-dispatch-theme] {
-  --dispatch-font: "Google Sans", system-ui, sans-serif;
   --dispatch-card-radius: 14px;
   --dispatch-color-scheme: dark;
   --dispatch-background: #0f0f10;
@@ -79,7 +71,7 @@
   min-height: 100dvh;
   background: var(--dispatch-background);
   color: var(--dispatch-foreground);
-  font: 400 14px/20px var(--dispatch-font);
+  font: 400 14px/20px var(--app-font);
   color-scheme: var(--dispatch-color-scheme);
 }
 .dispatch-content {
@@ -427,7 +419,7 @@
   padding: 23px;
   background: var(--dispatch-card);
   color: var(--dispatch-foreground);
-  font-family: var(--dispatch-font);
+  font-family: var(--app-font);
   font-size: 14px;
   line-height: 20px;
   outline: none;
@@ -541,7 +533,7 @@
   border-radius: 8px;
   padding: 11px 12px;
   font:
-    400 13px/18px var(--dispatch-font);
+    400 13px/18px var(--app-font);
   color: var(--dispatch-foreground);
 }
 .dispatch-dialog footer {

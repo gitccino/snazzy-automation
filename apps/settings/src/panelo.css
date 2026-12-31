@@ -127,11 +127,10 @@
   --color-popover: var(--panelo-popover);
   --color-popover-foreground: var(--panelo-popover-foreground);
   --color-ring: var(--panelo-ring);
-  --font-sans: var(--panelo-font-sans, ui-sans-serif, system-ui, sans-serif);
+  --font-sans: var(--app-font);
 }
 :root[data-panelo-records] {
   font-size: 16px;
-  --panelo-font-sans: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
   --card: var(--panelo-card);
   --border: var(--panelo-border);
   --foreground: var(--panelo-foreground);

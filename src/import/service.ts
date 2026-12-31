@@ -97,6 +97,7 @@ async function verifyKnownAirtableProduct(
   airtable: AirtableProductsClient,
   recordId: string,
   expected: Parameters<AirtableProductsClient["verifyProduct"]>[1],
+  holdOnMismatch = false,
 ): Promise<void> {
   let verified: boolean;
   try {
@@ -108,7 +109,7 @@ async function verifyKnownAirtableProduct(
     ) {
       throw error;
     }
-    await deleteInvalidAirtableProduct(airtable, recordId);
+    if (!holdOnMismatch) await deleteInvalidAirtableProduct(airtable, recordId);
     throw new OperationalError(
       "airtable_verification_failed",
       "Airtable Product verification returned a malformed row",
@@ -116,7 +117,7 @@ async function verifyKnownAirtableProduct(
     );
   }
   if (verified) return;
-  await deleteInvalidAirtableProduct(airtable, recordId);
+  if (!holdOnMismatch) await deleteInvalidAirtableProduct(airtable, recordId);
   throw new OperationalError(
     "airtable_verification_failed",
     "Airtable Product verification failed",
@@ -181,10 +182,22 @@ export async function downloadAndGroupSnapshot(
     ),
   );
   const groupingPhotos: GroupingPhoto[] = [];
+  const reservations = new Set(await deps.repo.manualReservations?.(deps.sourceAlbumId));
+  if ([...reservations].some(id => !byId.has(id))) {
+    throw new OperationalError("manual_reservation_missing", "QR scan cannot verify the manual batch boundary", false);
+  }
   const downloadBytes = async (photo: SourcePhoto) =>
     (await deps.imageSource.download(photo)).arrayBuffer();
   let lookahead: { index: number; bytes: Promise<ArrayBuffer> } | undefined;
   for (const [index, photo] of sortedEligiblePhotos.entries()) {
+    if (reservations.has(photo.applePhotoId)) {
+      markerId = "";
+      ignoring = false;
+      uncountedNewIgnoreGroup = false;
+      groupingPhotos.push({ applePhotoId: photo.applePhotoId, position: photo.position,
+        isMarker: false, r2Key: null, manualReservation: true });
+      continue;
+    }
     const asset = assetsByApplePhotoId.get(photo.applePhotoId) ?? null;
     let bytes: ArrayBuffer | undefined;
     const loadBytes = async () => {
@@ -195,7 +208,7 @@ export async function downloadAndGroupSnapshot(
       if (asset === null && lookahead === undefined) {
         for (let nextIndex = index + 1; nextIndex < sortedEligiblePhotos.length; nextIndex++) {
           const nextPhoto = sortedEligiblePhotos[nextIndex]!;
-          if (nextPhoto.applePhotoId === photo.applePhotoId) break;
+          if (nextPhoto.applePhotoId === photo.applePhotoId || reservations.has(nextPhoto.applePhotoId)) break;
           const nextAsset = assetsByApplePhotoId.get(nextPhoto.applePhotoId);
           if (nextAsset?.r2Key === null) break;
           if (nextAsset) continue;
@@ -340,7 +353,7 @@ export async function downloadAndGroupSnapshot(
   return { pendingGroups, orphanRange, checkpointPosition, ignoredGroupCount, heldGroups };
 }
 
-function signGroupPhotos(deps: ProcessGroupDeps, group: PersistedGroup) {
+export function signGroupPhotos(deps: Pick<ProcessGroupDeps, "assets" | "assetUrlTtlSeconds">, group: PersistedGroup) {
   return Promise.all(group.attachablePhotos.map(async ({ applePhotoId, r2Key }) => {
     if (!/^assets\/[A-Za-z0-9._-]+$/.test(r2Key)) {
       throw new OperationalError("invalid_asset_key", `Cannot expose malformed asset key for ${applePhotoId}`, false);
@@ -379,9 +392,10 @@ export async function processRecaptureGroupAttempt(
 }
 
 export async function processProductGroupAttempt(
-  deps: ProcessGroupDeps,
+  deps: Pick<ProcessGroupDeps, "assets" | "assetUrlTtlSeconds" | "repo" | "sequences" | "audit" | "airtable" | "productIdPrefix" | "airtableBaseId" | "airtableTableId">,
   group: PersistedGroup,
   importRunId: string,
+  options?: { manual: true },
 ): Promise<ProcessGroupOutcome> {
   const current = await deps.repo.findGroupByHash(group.groupId);
   if (current === null) {
@@ -405,14 +419,20 @@ export async function processProductGroupAttempt(
     now: () => new Date(current.createdAt),
   });
 
+  const filenames = options?.manual ? group.attachablePhotos.map(photo => photo.r2Key.slice("assets/".length)) : undefined;
   let productId = current.productId;
   try {
     if (group.attachablePhotos.length < 4) {
       throw new OperationalError("insufficient_product_photos", "A product requires at least four photos", false);
     }
     if (productId === null) {
-      const nextNumber = await deps.sequences.allocateNext("product_id");
-      productId = `${deps.productIdPrefix}-${nextNumber}`;
+      if (options?.manual) {
+        if (!deps.repo.allocateManualProductId) throw new Error("manual_product_id_unavailable");
+        productId = await deps.repo.allocateManualProductId(group.groupRowId, deps.productIdPrefix);
+      } else {
+        const nextNumber = await deps.sequences.allocateNext("product_id");
+        productId = `${deps.productIdPrefix}-${nextNumber}`;
+      }
       await deps.audit.record({
         correlationId: importRunId,
         actor: "system:import",
@@ -443,7 +463,9 @@ export async function processProductGroupAttempt(
           systemGroupId: group.groupId,
           uploadDate: intendedUploadDate,
           imageCount: group.attachablePhotos.length,
+          ...(filenames ? { filenames } : {}),
         },
+        options?.manual,
       );
       await deps.audit.record({
         correlationId: importRunId,
@@ -478,7 +500,8 @@ export async function processProductGroupAttempt(
       systemGroupId: group.groupId,
       uploadDate: intendedUploadDate,
       imageCount: group.attachablePhotos.length,
-    });
+      ...(filenames ? { filenames } : {}),
+    }, options?.manual);
     await deps.audit.record({
       correlationId: importRunId,
       actor: "system:import",

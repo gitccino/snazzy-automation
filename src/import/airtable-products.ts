@@ -21,7 +21,7 @@ const VerifyResponseSchema = z.object({
     "Product ID": z.string().min(1),
     "System Group ID": z.string().min(1),
     "Upload Date": z.string().min(1),
-    "Product Images": z.array(z.object({ url: z.string().min(1) })).optional(),
+    "Product Images": z.array(z.object({ url: z.string().min(1), filename: z.string().optional() })).optional(),
   }),
 });
 
@@ -44,6 +44,7 @@ export interface AirtableProductsClient {
       systemGroupId: string;
       uploadDate: string;
       imageCount: number;
+      filenames?: string[];
     },
   ): Promise<boolean>;
   deleteProduct(recordId: string): Promise<void>;
@@ -149,7 +150,8 @@ export function createAirtableProductsClient(config: {
         body.fields["Product ID"] === expected.productId &&
         body.fields["System Group ID"] === expected.systemGroupId &&
         body.fields["Upload Date"] === expected.uploadDate &&
-        (body.fields["Product Images"]?.length ?? 0) === expected.imageCount
+        (body.fields["Product Images"]?.length ?? 0) === expected.imageCount &&
+        (expected.filenames === undefined || expected.filenames.every((name, index) => body.fields["Product Images"]?.[index]?.filename === name))
       );
     },
 
@@ -172,12 +174,13 @@ const RecaptureResponseSchema = z.object({
     "Recapture Images": z.array(z.object({ filename: z.string(), url: z.string().url() })).optional(),
     "Merge Plan": z.string().optional(),
     "Applied At": z.string().optional(),
+    Product: z.array(z.string()).optional(),
   }),
 });
 
 
 export interface AirtableRecapturesClient {
-  saveRecapture(payload: Omit<AirtableProductPayload, "productId">): Promise<string>;
+  saveRecapture(payload: Omit<AirtableProductPayload, "productId"> & { productRecordId?: string }): Promise<string>;
 }
 
 
@@ -194,12 +197,13 @@ export function createAirtableRecapturesClient(config: {
   };
 
   return {
-    async saveRecapture({ systemGroupId, uploadDate, productImages }) {
+    async saveRecapture({ systemGroupId, uploadDate, productImages, productRecordId }) {
       const matches = ({ fields }: z.infer<typeof RecaptureResponseSchema>) => {
         const images = fields["Recapture Images"] ?? [];
         return fields["System Group ID"] === systemGroupId
           && fields["Upload Date"] === uploadDate
           && fields["Expected Photo Count"] === productImages.length
+          && (productRecordId === undefined || (fields.Product?.length === 1 && fields.Product[0] === productRecordId))
           && images.length === productImages.length
           && images.every((image, index) => image.filename === productImages[index]?.filename);
       };
@@ -216,6 +220,10 @@ export function createAirtableRecapturesClient(config: {
       }
       const record = existing.records[0];
       if (record && matches(record)) return record.id;
+      if (record && productRecordId !== undefined && record.fields.Product?.length &&
+        (record.fields.Product.length !== 1 || record.fields.Product[0] !== productRecordId)) {
+        throw new OperationalError("airtable_recapture_link_changed", "The recapture Product link changed", false);
+      }
       if (record && (record.fields["Merge Plan"] || record.fields["Applied At"])) {
         throw new OperationalError("airtable_recapture_already_reviewed", "Cannot update a recapture after merge has started", false);
       }
@@ -231,6 +239,7 @@ export function createAirtableRecapturesClient(config: {
               "Upload Date": uploadDate,
               "Expected Photo Count": productImages.length,
               "Recapture Images": productImages,
+              ...(productRecordId ? { Product: [productRecordId] } : {}),
             },
           }],
         }),

@@ -27,6 +27,7 @@ it("returns Thai not-found text for an unknown Product ID", async () => {
 });
 
 const uploadCases: Array<[UploadTriggerResult, string]> = [
+  [{ status: "preparing_manual", importRunId: "import-1" }, "⚙️ กำลังเตรียมรูปสำหรับจัดกลุ่ม..."],
   [{ status: "started", importRunId: "import-1" }, "เริ่มการนำเข้าสินค้า\nimport-1"],
   [{ status: "already_running" }, "⚠️ มีงานนำเข้ากำลังทำงานอยู่"],
   [{ status: "busy" }, "⚠️ มีงานนำเข้าเดิมที่ต้องตรวจสอบ"],

@@ -7,6 +7,7 @@ export interface GroupingPhoto {
   isMarker: boolean;
   markerKind?: MarkerKind;
   r2Key: string | null;
+  manualReservation?: true;
 }
 
 export type GroupMarkerKind = "product_start" | "recapture_start";
@@ -33,6 +34,11 @@ export function groupByMarkers(photos: GroupingPhoto[]): GroupingResult {
     current = null;
   };
   for (const photo of [...photos].sort((a, b) => a.position - b.position)) {
+    if (photo.manualReservation) {
+      flush();
+      ignoring = false;
+      continue;
+    }
     const kind = photo.markerKind ?? (photo.isMarker ? "product_start" : "none");
     if (kind === "product_start" || kind === "recapture_start") {
       flush();

@@ -128,9 +128,10 @@ export async function failImagePreparation(db: D1Database, clock: Clock, owner: 
 
 export async function findImportedOriginal(db: D1Database, recordId: string, filename: string): Promise<{ contentHash: string; r2Key: string } | null> {
   if (!/^[a-f0-9]{64}\.jpg$/.test(filename)) return null;
-  const group = await db.prepare(`SELECT g.id, g.group_hash, g.first_photo_id, g.last_photo_id, r.source_album_id
+  const group = await db.prepare(`SELECT g.id, g.group_hash, g.first_photo_id, g.last_photo_id, r.source_album_id,
+    EXISTS (SELECT 1 FROM manual_upload_batches b WHERE b.import_run_id=r.id) AS manual
     FROM product_groups g JOIN import_runs r ON r.id = g.import_run_id WHERE g.airtable_record_id = ? AND g.state = 'succeeded' LIMIT 1`)
-    .bind(recordId).first<{ id: string; group_hash: string; first_photo_id: string; last_photo_id: string; source_album_id: string }>();
+    .bind(recordId).first<{ id: string; group_hash: string; first_photo_id: string; last_photo_id: string; source_album_id: string; manual: number }>();
   if (!group) return null;
   let members = (await db.prepare("SELECT apple_photo_id, r2_key FROM product_group_image_members WHERE group_id = ? ORDER BY ordinal").bind(group.id)
     .all<{ apple_photo_id: string; r2_key: string | null }>()).results;
@@ -144,7 +145,7 @@ export async function findImportedOriginal(db: D1Database, recordId: string, fil
   }
   if (await sha256Hex(new TextEncoder().encode(JSON.stringify([group.source_album_id, members.map(photo => photo.apple_photo_id)]))) !== group.group_hash) return null;
   const key = `assets/${filename}`;
-  return members.slice(1).some(photo => photo.r2_key === key) ? { contentHash: filename.slice(0, 64), r2Key: key } : null;
+  return members.slice(group.manual ? 0 : 1).some(photo => photo.r2_key === key) ? { contentHash: filename.slice(0, 64), r2Key: key } : null;
 }
 
 // Take over terminal work without discarding an unresolved external write.

@@ -1,10 +1,11 @@
 import { z } from "zod";
 import { discoverHost } from "./token";
-import type { AlbumSnapshot, ImageSource, SourcePhoto } from "./types";
+import type { AlbumSnapshot, ImageSource, PhotoDownloadOptions, SourcePhoto } from "./types";
 import { OperationalError } from "../shared/errors";
 import { safeFetch, type Fetcher } from "../shared/http";
 import { sha256Hex } from "../shared/ids";
 import { createCloudKitClient } from "./cloudkit";
+import { fetchICloudPhoto } from "./download";
 
 const DerivativesSchema = z.record(
   z.string(),
@@ -163,8 +164,8 @@ export function createICloudClient(input: string, fetcher: Fetcher): ImageSource
     return { sourceAlbumId, fetchedAt: new Date().toISOString(), photos };
   }
 
-  async function download(photo: SourcePhoto): Promise<Response> {
-    return safeFetch(photo.derivativeUrl, undefined, { fetcher, redactUrlPatterns: redact });
+  async function download(photo: SourcePhoto, options?: PhotoDownloadOptions): Promise<Response> {
+    return fetchICloudPhoto(photo.derivativeUrl, undefined, { fetcher, redactUrlPatterns: redact }, options);
   }
 
   return { getSnapshot, download };

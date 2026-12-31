@@ -60,6 +60,25 @@ type DesiredAttachment =
   | { id: string; filename: string; kind: "existing" }
   | { url: string; filename: string; kind: "upload" };
 
+const ExpectedAttachmentSchema = z.discriminatedUnion("kind", [
+  AttachmentIdentitySchema.extend({ kind: z.literal("existing") }),
+  z.object({ kind: z.literal("upload"), filename: z.string().min(1) }),
+]);
+type ExpectedAttachment = z.infer<typeof ExpectedAttachmentSchema>;
+export const mergeWriteIntentSchema = z.object({
+  recordId: z.string().min(1),
+  plan: MergePlanSchema,
+  expected: z.array(ExpectedAttachmentSchema).min(1),
+});
+export type MergeWriteIntent = z.infer<typeof mergeWriteIntentSchema>;
+
+type ManualWrite = {
+  intent: MergeWriteIntent | null;
+  assertActive(): Promise<void>;
+  beginWrite(intent: MergeWriteIntent): Promise<void>;
+  rejectWrite(): Promise<void>;
+};
+
 export interface MergeRecaptureSummary {
   scanned: number;
   applied: number;
@@ -134,7 +153,7 @@ function desiredAttachments(plan: MergePlan, current: Attachment[], sources: Att
   ];
 }
 
-function matchesDesired(current: Attachment[], desired: DesiredAttachment[]): boolean {
+function matchesDesired(current: Attachment[], desired: ExpectedAttachment[]): boolean {
   return (
     current.length === desired.length &&
     new Set(current.map((attachment) => attachment.id)).size === current.length &&
@@ -148,7 +167,9 @@ function matchesDesired(current: Attachment[], desired: DesiredAttachment[]): bo
 
 export async function runMergeRecapture(options: {
   env: MergeRecaptureEnv;
+  target?: { recordId: string; productRecordId: string; systemGroupId: string };
   fetch?: Fetcher;
+  manualWrite?: ManualWrite;
   now?: () => Date;
   sleep?: (milliseconds: number) => Promise<void>;
   log?: (message: string) => void;
@@ -174,27 +195,44 @@ export async function runMergeRecapture(options: {
   const sleep = options.sleep ?? ((milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds)));
   let requested = false;
 
-  async function request<T>(url: string, schema: z.ZodType<T>, fields?: object): Promise<T> {
+  const manualWrite = options.manualWrite;
+  const intent = manualWrite?.intent;
+
+  async function request<T>(url: string, schema: z.ZodType<T>, fields?: object, productWrite?: MergeWriteIntent): Promise<T> {
     if (requested) await sleep(250);
     requested = true;
+    if (fields !== undefined) {
+      if (productWrite) await manualWrite?.beginWrite(productWrite);
+      else await manualWrite?.assertActive();
+    }
     const response = await fetcher(url, {
       headers,
       ...(fields === undefined ? {} : { method: "PATCH", body: JSON.stringify({ fields }) }),
     });
-    if (!response.ok) throw new Error(`Airtable ${fields ? "PATCH" : "GET"} failed with status ${response.status}`);
+    if (!response.ok) {
+      // A transport error or server failure can occur after Airtable has accepted the PATCH.
+      if (productWrite && [400, 401, 403, 404, 405, 413, 415, 422, 429].includes(response.status)) {
+        await manualWrite?.rejectWrite();
+      }
+      throw new Error(`Airtable ${fields ? "PATCH" : "GET"} failed with status ${response.status}`);
+    }
     return schema.parse(await response.json());
   }
 
   async function readRecapture(recordId: string): Promise<Recapture> {
     const record = await request(`${recapturesUrl}/${encodeURIComponent(recordId)}`, RecaptureSchema);
     if (record.id !== recordId) throw new Error("Airtable returned a different recapture record");
+    if (options.target && (record.fields.Product.length !== 1 || record.fields.Product[0] !== options.target.productRecordId ||
+      record.fields["System Group ID"] !== options.target.systemGroupId)) throw new Error("Target recapture identity changed");
     return record;
   }
 
   const records = new Map<string, z.infer<typeof PageSchema>["records"][number]>();
   const seenOffsets = new Set<string>();
   let offset: string | undefined;
-  do {
+  if (options.target) {
+    records.set(options.target.recordId, { id: options.target.recordId, fields: {} });
+  } else do {
     const url = new URL(recapturesUrl);
     url.searchParams.set("filterByFormula", "{Applied At}=BLANK()");
     url.searchParams.set("pageSize", "100");
@@ -227,7 +265,13 @@ export async function runMergeRecapture(options: {
       const fields = recapture.fields;
       linkedProductId = fields.Product.length === 1 ? fields.Product[0] : undefined;
       let skipped: string | undefined;
-      if (fields["Applied At"]) skipped = "Already applied";
+      if (fields["Applied At"] && !manualWrite) {
+        if (options.target) {
+          const plan = MergePlanSchema.parse(JSON.parse(fields["Merge Plan"] ?? "null"));
+          assertPlanMatches(plan, recapture, options.target.productRecordId);
+        }
+        skipped = "Already applied";
+      }
       else if (fields.Product.length !== 1) skipped = "Link exactly one Product before merging";
       else if (linkedProductId && blockedProducts.has(linkedProductId)) skipped = "An earlier batch for this Product failed; retry it before this batch";
       if (skipped) {
@@ -248,6 +292,8 @@ export async function runMergeRecapture(options: {
       let product = await request(productUrl, ProductSchema);
       if (product.id !== productId) throw new Error("Airtable returned a different product record");
       let plan: MergePlan;
+      if ((intent || (manualWrite && fields["Applied At"])) && !fields["Merge Plan"]) throw new Error("Saved merge evidence is missing");
+      if (intent && intent.recordId !== recordId) throw new Error("Saved recapture identity changed");
       if (fields["Merge Plan"]) {
         plan = MergePlanSchema.parse(JSON.parse(fields["Merge Plan"]));
       } else {
@@ -261,7 +307,7 @@ export async function runMergeRecapture(options: {
         await request(`${recapturesUrl}/${encodeURIComponent(recordId)}`, z.unknown(), { "Merge Plan": JSON.stringify(plan) });
       }
       recapture = await readRecapture(recordId);
-      if (recapture.fields["Applied At"]) throw new Error("Recapture was applied during this run; merge stopped");
+      if (recapture.fields["Applied At"] && !manualWrite) throw new Error("Recapture was applied during this run; merge stopped");
       if (recapture.fields.Product.length !== 1 || recapture.fields.Product[0] !== productId) {
         throw new Error("Product link changed during this run");
       }
@@ -270,16 +316,27 @@ export async function runMergeRecapture(options: {
       assertPlanMatches(plan, recapture, productId);
       product = await request(productUrl, ProductSchema);
       if (product.id !== productId) throw new Error("Airtable returned a different product record");
-      const desired = desiredAttachments(plan, product.fields[productImagesField], recapture.fields["Recapture Images"]);
-      if (!matchesDesired(product.fields[productImagesField], desired)) {
-        await request(productUrl, z.unknown(), {
-          [productImagesField]: desired.map((attachment) => attachment.kind === "existing"
-            ? { id: attachment.id }
-            : { url: attachment.url, filename: attachment.filename }),
+      let expected: ExpectedAttachment[];
+      if (intent) {
+        if (JSON.stringify(intent.plan) !== JSON.stringify(plan)) throw new Error("Merge Plan changed after the product write");
+        expected = intent.expected;
+        if (!matchesDesired(product.fields[productImagesField], expected)) throw new Error("The prior product write could not be verified");
+      } else {
+        const desired = desiredAttachments(plan, product.fields[productImagesField], recapture.fields["Recapture Images"]);
+        expected = desired.map(attachment => attachment.kind === "existing" ? attachment : {
+          kind: "upload", filename: attachment.filename,
         });
+        if (!matchesDesired(product.fields[productImagesField], expected)) {
+          if (recapture.fields["Applied At"]) throw new Error("The prior product write could not be verified");
+          await request(productUrl, z.unknown(), {
+            [productImagesField]: desired.map(attachment => attachment.kind === "existing"
+              ? { id: attachment.id }
+              : { url: attachment.url, filename: attachment.filename }),
+          }, manualWrite ? { recordId, plan, expected } : undefined);
+        }
       }
       const verified = await request(productUrl, ProductSchema);
-      if (verified.id !== productId || !matchesDesired(verified.fields[productImagesField], desired)) {
+      if (verified.id !== productId || !matchesDesired(verified.fields[productImagesField], expected)) {
         throw new Error("Product attachment read-back did not match the merge plan; merge remains pending");
       }
       const finalRecapture = await readRecapture(recordId);
@@ -290,10 +347,15 @@ export async function runMergeRecapture(options: {
       if (finalRecapture.fields["Merge Plan"] !== recapture.fields["Merge Plan"]) {
         throw new Error("Merge Plan changed before Applied At could be saved");
       }
-      const appliedAt = now().toISOString();
-      await request(`${recapturesUrl}/${encodeURIComponent(recordId)}`, z.unknown(), { "Applied At": appliedAt });
-      const applied = await readRecapture(recordId);
-      if (!applied.fields["Applied At"]) throw new Error("Applied At did not persist; retry will verify the product again");
+      if (!finalRecapture.fields["Applied At"]) {
+        await request(`${recapturesUrl}/${encodeURIComponent(recordId)}`, z.unknown(), { "Applied At": now().toISOString() });
+        const applied = await readRecapture(recordId);
+        if (!applied.fields["Applied At"]) throw new Error("Applied At did not persist; retry will verify the product again");
+        if (manualWrite) {
+          assertPlanMatches(plan, applied, productId);
+          if (applied.fields["Merge Plan"] !== finalRecapture.fields["Merge Plan"]) throw new Error("Merge Plan changed while saving Applied At");
+        }
+      }
       summary.applied += 1;
       summary.results.push({ recordId, status: "applied", detail: `Merged ${plan.sources.length} images into ${productId}` });
       options.log?.(`${recordId} applied to ${productId}.`);

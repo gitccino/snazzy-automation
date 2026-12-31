@@ -221,7 +221,7 @@ it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEG
       { productId: "A-1", soldPrice }, actor, "evt-command", true, d,
     )).resolves.toEqual({
       kind: "text",
-      text: "ราคาต้องเป็นจำนวนเต็มบาท เช่น THB 1,290",
+      text: "⚠️ รูปแบบราคาขายไม่ถูกต้อง",
     });
 
     expect(d.repo.createPending).not.toHaveBeenCalled();
