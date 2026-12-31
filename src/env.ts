@@ -9,13 +9,7 @@ export interface Env {
   LINE_CONTEXT_BUCKET: R2Bucket;
   IMAGES_BUCKET: R2Bucket;
   IMAGES: ImagesBinding;
-  LINE_COMMAND_WORKFLOW: Workflow<{
-    event: import("./line/types").LineIngressEvent;
-    receivedAt?: string;
-    directMessengerQuote?: boolean;
-    directDispatchComplete?: boolean;
-    context?: import("./settings/schema").OperationContext;
-  }>;
+  LINE_COMMAND_WORKFLOW: Workflow<import("./line/command-workflow").LineCommandWorkflowParams>;
   LINE_MUTATION_FOLLOWUP_WORKFLOW: Workflow<
     import("./line/mutation-recovery").FollowupParams
   >;
@@ -39,4 +33,7 @@ export interface Env {
   MANUAL_UPLOAD_WEB_ORIGIN?: string;
   AIRTABLE_RECAPTURES_TABLE_ID?: string;
   ENVIRONMENT?: string;
+  LINE_INFERENCE_ENABLED?: string;
+  LINE_INFERENCE_GROUP_ID?: string;
+  LINE_INFERENCE_STAFF_IDS?: string;
 }

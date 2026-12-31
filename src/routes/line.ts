@@ -1,4 +1,5 @@
 import { captureLineContext } from "../line/context";
+import { inferenceMessageIds } from "../line/inference";
 import { isDispatchComplete, reserveDispatchComplete, replyDispatchComplete } from "../messenger/dispatch-complete-reply";
 import { createDispatchStore } from "../messenger/dispatch-store";
 import { isDirectMessengerQuote, replyMessengerQuote } from "../messenger/quote-reply";
@@ -273,11 +274,16 @@ export async function handleLineRoute(
         await (await env.LINE_COMMAND_WORKFLOW.get(id)).status();
       }
     }
+    const inferenceRefs = inferenceMessageIds(env, payload, config.lineAllowedGroupIds);
     for (let offset = 0; offset < ordinary.length; offset += 100) {
-      const batch = await Promise.all(ordinary.slice(offset, offset + 100).map(async (event) => ({
-        id: await lineCommandWorkflowId(event.webhookEventId),
-        params: { event, receivedAt, context: { ...context, replyGroupId: event.source.groupId } },
-      })));
+      const batch = await Promise.all(ordinary.slice(offset, offset + 100).map(async (event) => {
+        const inferenceMessageId = event.type === "queue-trigger" ? inferenceRefs.get(event.webhookEventId) : undefined;
+        return {
+          id: await lineCommandWorkflowId(event.webhookEventId),
+          params: { event, receivedAt, context: { ...context, replyGroupId: event.source.groupId },
+            ...(inferenceMessageId ? { inferenceMessageId } : {}) },
+        };
+      }));
       await env.LINE_COMMAND_WORKFLOW.createBatch(batch);
     }
     await settleQuotes();

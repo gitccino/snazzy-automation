@@ -1,3 +1,4 @@
+import { prepareLineInference } from "./inference";
 import { hasProcessedLineEvent } from "../db/line-repository";
 import { dispatchCompleteRecoveryDelayMs, isDispatchComplete, replyDispatchComplete } from "../messenger/dispatch-complete-reply";
 import { replyMessengerQuote, isDirectMessengerQuote } from "../messenger/quote-reply";
@@ -137,12 +138,13 @@ export async function runLineCommandRecovery(
   return { status: "failed" as const };
 }
 
-interface LineCommandWorkflowParams {
+export interface LineCommandWorkflowParams {
   event: LineIngressEvent;
   context?: OperationContext;
   receivedAt?: string;
   directMessengerQuote?: boolean;
   directDispatchComplete?: boolean;
+  inferenceMessageId?: string;
 }
 
 export class LineCommandWorkflow extends WorkflowEntrypoint<Env, LineCommandWorkflowParams> {
@@ -241,7 +243,19 @@ export class LineCommandWorkflow extends WorkflowEntrypoint<Env, LineCommandWork
       await deps.repo.claimEvent(event.webhookEventId,event.source.groupId);
     });
     queued=await queueStartFailure(reply,deps.clock,deps.publicBaseUrl);
-    const status=await step.do('reply-once',attemptOptions,()=>deliverEventReply({eventId:event.webhookEventId,groupId:event.source.groupId,workflowId:input.instanceId,receivedAt,replyToken:event.replyToken,commandReply:queued ? null : reply,drainQueue:event.type!=='postback',publicBaseUrl:deps.publicBaseUrl},{repo:createLineReplyRepository(this.env.DB,deps.clock),line:deps.line,clock:deps.clock,isGroupAllowed:allowed,feedback:createWorkflowFeedbackRepository(this.env.DB)}));
+    const inferenceMessageId = input.payload.inferenceMessageId;
+    const inferenceRef = event.type === 'queue-trigger' && inferenceMessageId && event.timestamp !== undefined
+      ? { groupId: event.source.groupId, messageId: inferenceMessageId, timestamp: event.timestamp }
+      : undefined;
+    const status = await step.do('reply-once', attemptOptions, () => deliverEventReply({
+      eventId: event.webhookEventId, groupId: event.source.groupId, workflowId: input.instanceId,
+      receivedAt, replyToken: event.replyToken, commandReply: queued ? null : reply,
+      drainQueue: event.type !== 'postback', publicBaseUrl: deps.publicBaseUrl,
+      preparePrivateReply: inferenceRef ? () => prepareLineInference(this.env, inferenceRef) : undefined,
+    }, {
+      repo: createLineReplyRepository(this.env.DB, deps.clock), line: deps.line, clock: deps.clock,
+      isGroupAllowed: allowed, feedback: createWorkflowFeedbackRepository(this.env.DB),
+    }));
     if (event.type === 'message' && parsed && !parsed.ok && parsed.code === 'unknown_command') {
       await step.do('dispatch-pending-verification', attemptOptions, async () => {
         try {

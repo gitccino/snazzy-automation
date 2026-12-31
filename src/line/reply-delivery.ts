@@ -6,7 +6,7 @@ import type { Clock } from '../shared/time';
 import { LineReplyError, validateReplyMessages, type LineClient } from './client';
 import { renderCommandReply } from './reply-renderer';
 import type { CommandReply } from './soldout';
-import type { TerminalResultV1 } from './reply-types';
+import type { LineReplyMessage, TerminalResultV1 } from './reply-types';
 
 function unconfirmedPublicationResult(row:{run_id:string;generation:number;notification_cycle:number}, facts:{thaiDate:string;airtableRunUrl:string;publicBaseUrl:string;stage?:string;failureCode?:string;imageDiagnostic?:unknown}):TerminalResultV1 {
   let messages:TerminalResultV1['messages'];
@@ -29,14 +29,22 @@ export async function retryReplyPersistence<T>(operation:()=>Promise<T>):Promise
     catch(error) { if(attempt===2)throw error; await new Promise(resolve=>setTimeout(resolve,1000)); }
   }
 }
+export type PrivateLineReply = {
+  message: LineReplyMessage;
+  stillValid(): Promise<boolean>;
+  onAccepted?(messageId: string): Promise<void>;
+};
+
 export async function deliverEventReply(input: {
   eventId:string; groupId:string; workflowId:string; receivedAt:string; replyToken:string;
   commandReply:CommandReply|null; drainQueue:boolean; publicBaseUrl:string;
+  preparePrivateReply?: () => Promise<PrivateLineReply | undefined>;
 }, deps: {repo:LineReplyRepository;line:Pick<LineClient,'sendReplyMessages'>;clock:Clock;isGroupAllowed(groupId:string):Promise<boolean>;feedback?:ReturnType<typeof createWorkflowFeedbackRepository>})
 :Promise<'accepted'|'rejected'|'uncertain'|'ignored'|'duplicate'> {
   const fresh=()=>Number.isFinite(Date.parse(input.receivedAt)) && deps.clock.now().getTime()-Date.parse(input.receivedAt)<=45000;
   if(!input.replyToken.trim() || !fresh() || !await deps.isGroupAllowed(input.groupId))return 'ignored';
   const normal=input.commandReply ? renderCommandReply(input.commandReply,input.publicBaseUrl):[];
+  let privateReply = await input.preparePrivateReply?.().catch(() => undefined);
   let repairBlocked=false;
   if(input.drainQueue && deps.feedback) {
     try {
@@ -113,32 +121,49 @@ export async function deliverEventReply(input: {
   if(head?.state==='pending') {
     try {
       validateReplyMessages(head.result.messages);
-      if(normal.length+head.result.messages.length<=5)candidate=head;
+      if(normal.length+Number(!!privateReply)+head.result.messages.length<=5)candidate=head;
     } catch { /* Keep the malformed head for owner inspection. */ }
   }
-  let messages=candidate ? [...normal,...candidate.result.messages]:normal;
-  if(!messages.length)return 'ignored';
-  validateReplyMessages(messages);
-  const prepare=(sequence:number|null)=>deps.repo.prepareDispatch({...input,candidateSequence:sequence,messages});
-  let prepared=await prepare(candidate?.sequence??null);
+  let durableMessages=candidate ? [...normal,...candidate.result.messages]:normal;
+  if(!durableMessages.length && !privateReply)return 'ignored';
+  validateReplyMessages(privateReply ? [privateReply.message, ...durableMessages] : durableMessages);
+  // Only the durable portion belongs in dispatch evidence.
+  const prepare=(sequence:number|null)=>deps.repo.prepareDispatch({
+    ...input, candidateSequence:sequence, messages:durableMessages,
+  });
+  let queuedSequence = candidate?.sequence ?? null;
+  let prepared=await prepare(queuedSequence);
   if(prepared==='head_changed') {
-    if(!normal.length)return 'ignored';
-    messages=normal; prepared=await prepare(null);
+    if(!normal.length && !privateReply)return 'ignored';
+    queuedSequence = null;
+    durableMessages=normal; prepared=await prepare(queuedSequence);
   }
   if(prepared!=='prepared')return 'duplicate';
-  if(!fresh() || !await deps.isGroupAllowed(input.groupId)) {
+  if (privateReply && !await privateReply.stillValid().catch(() => false)) privateReply = undefined;
+  const messages = privateReply ? [privateReply.message, ...durableMessages] : durableMessages;
+  if(!messages.length || !fresh() || !await deps.isGroupAllowed(input.groupId)) {
     await deps.repo.abandonPrepared(input.eventId);return 'ignored';
   }
   if(!await deps.repo.beginDispatch(input.eventId))return 'duplicate';
-  let receipt:{requestId:string|null};
-  try { receipt=await deps.line.sendReplyMessages(input.replyToken,messages); }
+  let receipt: Awaited<ReturnType<LineClient['sendReplyMessages']>>;
+  try {
+    receipt = privateReply?.onAccepted
+      ? await deps.line.sendReplyMessages(input.replyToken, messages, { readFirstSentMessageId: true })
+      : await deps.line.sendReplyMessages(input.replyToken, messages);
+  }
   catch(error) {
     if(error instanceof LineReplyError && error.classification==='definite_rejection') {
-      await retryReplyPersistence(()=>deps.repo.reject(input.eventId,error.disposition,{status:error.status,requestId:error.requestId}));return 'rejected';
+      const disposition = privateReply && queuedSequence !== null && error.status === 400 && error.rejectedFirstMessageOnly
+        ? 'retry_on_new_event' : error.disposition;
+      await retryReplyPersistence(()=>deps.repo.reject(input.eventId,disposition,{status:error.status,requestId:error.requestId}));return 'rejected';
     }
     await retryReplyPersistence(()=>deps.repo.markUncertain(input.eventId,error instanceof LineReplyError?{status:error.status,requestId:error.requestId}:undefined));return 'uncertain';
   }
   // Receipt persistence is separate: retrying it must never repeat the external send.
   await retryReplyPersistence(()=>deps.repo.accept(input.eventId,receipt.requestId));
+  if (privateReply?.onAccepted && receipt.readFirstSentMessageId) {
+    const messageId = await receipt.readFirstSentMessageId();
+    if (messageId) await privateReply.onAccepted(messageId).catch(() => undefined);
+  }
   return 'accepted';
 }

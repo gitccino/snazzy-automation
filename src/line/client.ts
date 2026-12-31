@@ -16,8 +16,11 @@ export interface LineButton {
 }
 
 export class LineReplyError extends OperationalError {
-  constructor(public classification: 'definite_rejection' | 'unknown_outcome', public status: number | null, public disposition: RejectionDisposition = 'blocked_payload', public requestId: string | null = null, options?: ErrorOptions) {
+  readonly rejectedFirstMessageOnly: boolean;
+
+  constructor(public classification: 'definite_rejection' | 'unknown_outcome', public status: number | null, public disposition: RejectionDisposition = 'blocked_payload', public requestId: string | null = null, options?: ErrorOptions & { rejectedFirstMessageOnly?: boolean }) {
     super('line_reply_failed', `LINE reply ${classification} (status ${status ?? 'unknown'})`, false, options);
+    this.rejectedFirstMessageOnly = options?.rejectedFirstMessageOnly ?? false;
   }
 }
 export function validateReplyMessages(messages: LineReplyMessage[]): void {
@@ -28,8 +31,23 @@ export function validateReplyMessages(messages: LineReplyMessage[]): void {
     throw new OperationalError('line_invalid_reply_bundle', 'Invalid reply message', false);
   }
 }
+type ReplyReceipt = { requestId: string | null; readFirstSentMessageId?: () => Promise<string | undefined> };
+type ReplyReceiptOptions = { readFirstSentMessageId: boolean };
+const firstSentMessage = z.object({ sentMessages: z.array(z.object({ id: z.string().min(1) })).min(1) });
+
+const replyErrorBody = z.strictObject({ message: z.string(), details: z.unknown().optional() });
+const indexedReplyDetails = z.array(z.strictObject({
+  message: z.string().trim().min(1),
+  property: z.enum(["messages[0]", "messages[0].text", "messages[0].type"]),
+})).min(1);
+
+function rejectsOnlyFirstMessage(body: z.infer<typeof replyErrorBody>) {
+  const details = indexedReplyDetails.safeParse(body.details).data;
+  return !!details && body.message === `The request body has ${details.length} error(s)`;
+}
+
 export interface LineClient {
-  sendReplyMessages(replyToken: string, messages: LineReplyMessage[]): Promise<{ requestId: string | null }>;
+  sendReplyMessages(replyToken: string, messages: LineReplyMessage[], options?: ReplyReceiptOptions): Promise<ReplyReceipt>;
   pushMessage(toGroupId: string, text: string, contents?: Record<string, unknown>): Promise<void>;
   replyFlex(replyToken: string, altText: string, contents: Record<string, unknown>): Promise<void>;
   replyQuotedText(replyToken: string, text: string, quoteToken: string): Promise<void>;
@@ -69,7 +87,7 @@ export function createLineClient(config: {
     }
   }
 
-  async function sendReplyMessages(replyToken: string, messages: LineReplyMessage[]): Promise<{requestId:string|null}> {
+  async function sendReplyMessages(replyToken: string, messages: LineReplyMessage[], options?: ReplyReceiptOptions): Promise<ReplyReceipt> {
     validateReplyMessages(messages);
     if (!replyToken.trim()) throw new OperationalError('line_invalid_reply_token', 'Missing reply token', false);
     let response: Response;
@@ -77,11 +95,23 @@ export function createLineClient(config: {
       response = await config.fetch('https://api.line.me/v2/bot/message/reply', { method:'POST', headers, body:JSON.stringify({replyToken,messages}) });
     } catch (error) { throw new LineReplyError('unknown_outcome', null, 'blocked_payload', null, { cause: error }); }
     const requestId = response.headers.get('x-line-request-id');
-    if (response.ok) return {requestId};
+    if (response.ok) {
+      if (!options?.readFirstSentMessageId) return { requestId };
+      return { requestId, readFirstSentMessageId: async () => {
+        const body = await response.json().catch(() => undefined);
+        return firstSentMessage.safeParse(body).data?.sentMessages[0]?.id;
+      } };
+    }
     if (response.status >= 500) throw new LineReplyError('unknown_outcome',response.status,'blocked_payload',requestId);
-    let tokenError=false;
-    try { const body = await response.json() as {message?:unknown}; tokenError=typeof body.message === 'string' && /reply token/i.test(body.message); } catch { /* status still proves rejection */ }
-    throw new LineReplyError('definite_rejection',response.status,response.status===429 || tokenError ? 'retry_on_new_event' : [401,403].includes(response.status) ? 'blocked_configuration' : 'blocked_payload',requestId);
+    const body = replyErrorBody.safeParse(await response.json().catch(() => undefined)).data;
+    const tokenError = response.status === 400 && !!body
+      && /^(?:invalid|expired) reply token\.?$/i.test(body.message)
+      && (body.details === undefined || (Array.isArray(body.details) && body.details.length === 0));
+    const disposition = response.status === 429 || tokenError ? 'retry_on_new_event'
+      : [401, 403].includes(response.status) ? 'blocked_configuration' : 'blocked_payload';
+    throw new LineReplyError('definite_rejection', response.status, disposition, requestId, {
+      rejectedFirstMessageOnly: response.status === 400 && !!body && rejectsOnlyFirstMessage(body),
+    });
   }
   async function reply(replyToken:string, messages:LineReplyMessage[]):Promise<void> {
     if (config.pushReplies) return send('https://api.line.me/v2/bot/message/reply',{replyToken,messages},'line_reply_failed');
